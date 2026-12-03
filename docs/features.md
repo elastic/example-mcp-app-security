@@ -74,6 +74,20 @@ Rule management dashboard:
 - Noisy rules analysis (top rules by alert volume with bar chart)
 - Enable/disable toggle
 
+## Alert Zero Proposals
+
+Alert Zero is Elastic Security's AI SOC. Its Workers (AI agents such as Alert Triage and Rule Tuning) investigate and then create **proposals**: actions that wait for a person to approve or decline. This view is the review queue for those proposals:
+
+- **Queue of pending proposals**: sorted by impact and confidence, filtered by assignment (all, mine, unassigned) and category (respond, investigate, configure)
+- **Proposal detail**: every proposal field, the exact action input, revision history, and other proposals on the same investigation
+- **Agent activity and evidence**: the investigation's reasoning, tool calls, attachments, and the alerts behind it
+- **Human-only decisions**: Approve and Decline are buttons in the view. The model can explain a proposal and recommend a decision. The approve and decline tools are app-only, so hosts that follow the MCP Apps visibility rules keep them out of the model's reach
+- **Proposed actions**: isolate host, kill or suspend process, dump process memory, close alerts as false positive, close an Attack Discovery investigation, run a deep forensics investigation, edit, create, enable or install a detection rule, add a rule exception
+- **Availability check**: when Alert Zero is not available in a space, the view and the `check-alert-zero-status` tool say why and how to fix it
+- **Deep links** to the proposal's investigation in Alert Zero and Agent Builder in Kibana
+
+Requirements are in [permissions.md](./permissions.md#alert-zero).
+
 ## Sample Data Generator
 
 Generate ECS-compliant security events:
