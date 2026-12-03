@@ -8,6 +8,7 @@
 import React, { useMemo } from "react";
 import { KpiStrip, KpiTile } from "../../../../shared/components";
 import type { AlertZeroProposalCard } from "../../../../shared/alert-zero-types";
+import { useClock } from "../../clock";
 import { computeKpis } from "./list-model";
 
 export interface AlertZeroKpisProps {
@@ -20,7 +21,8 @@ export interface AlertZeroKpisProps {
 }
 
 export function AlertZeroKpis({ totalAwaitingDecision, cards, partial }: AlertZeroKpisProps) {
-  const kpis = useMemo(() => computeKpis(cards), [cards]);
+  const { now } = useClock();
+  const kpis = useMemo(() => computeKpis(cards, now), [cards, now]);
   const qualifier = partial ? "in view" : undefined;
   const tileCount = kpis.pastDeadline > 0 ? 6 : 5;
 

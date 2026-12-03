@@ -15,7 +15,7 @@ import {
   type ProposalWithMetadata,
 } from "../../../../shared/alert-zero-types";
 import type { ToastTone } from "../../../../shared/components";
-import { getProposalPhase, humanize, parseTime } from "../detail/helpers";
+import { getProposalPhase, humanize, parseTime, readableExecutionError } from "../detail/helpers";
 
 export const RATIONALE_MAX = 4096;
 export const APPLY_POLL_INTERVAL_MS = 3000;
@@ -218,7 +218,7 @@ export function settledToast(p: ProposalWithMetadata): SettledToast {
     case "applied":
       return { message: `Applied — ${title}`, tone: "success" };
     case "failed": {
-      const reason = p.executionError ? `: ${p.executionError}` : "";
+      const reason = p.executionError ? `: ${readableExecutionError(p.executionError).text}` : "";
       const retry = p.supersededBy ? " Alert Zero re-offered it as a new proposal." : "";
       return { message: `Action failed — ${title}${reason}.${retry}`, tone: "danger" };
     }

@@ -17,8 +17,17 @@ import {
   taggedAlertsState,
   toReplacementMap,
   verdictLabel,
+  visualizationInfo,
 } from "./attachments";
-import { deadlineLabel, getPhaseMeta, isWorkerActor } from "./helpers";
+import { expiryInfo } from "../list/list-model";
+import {
+  deadlineLabel,
+  expiryLabel,
+  getPhaseMeta,
+  isWorkerActor,
+  readableExecutionError,
+  timeLeftLabel,
+} from "./helpers";
 import {
   buildTimeline,
   eventLabel,
@@ -28,7 +37,13 @@ import {
   stepLabel,
   summarizeEvent,
 } from "./timeline";
-import { makeCurrentInvestigation, makeInvestigation } from "./testFixtures";
+import {
+  FORENSICS_TEMPLATE,
+  HTTP_ERROR_RAW,
+  HTTP_ERROR_READABLE,
+  makeCurrentInvestigation,
+  makeInvestigation,
+} from "./testFixtures";
 
 describe("getPhaseMeta", () => {
   it.each([
@@ -37,7 +52,7 @@ describe("getPhaseMeta", () => {
     [{ status: "executing", decision: "approved" as const }, "Applying", "primary"],
     [{ status: "succeeded", decision: "approved" as const }, "Applied", "success"],
     [{ status: "failed", decision: "approved" as const }, "Failed", "danger"],
-    [{ status: "no_action", decision: "approved" as const }, "Approved – no action", "default"],
+    [{ status: "no_action", decision: "approved" as const }, "Approved — no action", "default"],
     [{ status: "no_action", decision: "dismissed" as const }, "Declined", "default"],
     [{ status: "expired" }, "Expired", "warning"],
     [{ status: "superseded" }, "Superseded", "default"],
@@ -56,6 +71,91 @@ describe("deadlineLabel", () => {
     expect(deadlineLabel("2026-10-14T12:00:00Z", now)).toBe("Expires in 3d");
     expect(deadlineLabel("2026-10-11T11:00:00Z", now)).toBe("Past deadline");
     expect(deadlineLabel(undefined, now)).toBeUndefined();
+  });
+});
+
+describe("time left on a deadline", () => {
+  const now = Date.parse("2026-10-11T12:00:00Z");
+  const SECOND = 1000;
+  const MINUTE = 60 * SECOND;
+  const HOUR = 60 * MINUTE;
+
+  it.each([
+    ["59s", 59 * SECOND, "Expires in <1m"],
+    ["1m", MINUTE, "Expires in 1m"],
+    ["59m59s", HOUR - SECOND, "Expires in 59m"],
+    ["2h32m", 2 * HOUR + 32 * MINUTE, "Expires in 2h"],
+    ["23h59m", 23 * HOUR + 59 * MINUTE, "Expires in 23h"],
+    ["24h", 24 * HOUR, "Expires in 24h"],
+    ["36h", 36 * HOUR, "Expires in 36h"],
+    ["47h59m", 47 * HOUR + 59 * MINUTE, "Expires in 47h"],
+    ["48h", 48 * HOUR, "Expires in 2d"],
+    ["71h59m", 71 * HOUR + 59 * MINUTE, "Expires in 2d"],
+    ["now", 0, "Past deadline"],
+    ["1s ago", -SECOND, "Past deadline"],
+  ])("gives the queue card and the detail header the same label with %s left", (_name, left, expected) => {
+    const expiresAt = new Date(now + left).toISOString();
+    expect(deadlineLabel(expiresAt, now)).toBe(expected);
+    expect(expiryInfo(expiresAt, now)?.label).toBe(expected);
+    expect(expiryLabel(now + left, now)).toBe(expected);
+  });
+
+  it("never overstates the time left", () => {
+    expect(timeLeftLabel(0)).toBe("<1m");
+    expect(timeLeftLabel(90 * MINUTE)).toBe("1h");
+    expect(timeLeftLabel(3 * 24 * HOUR - 1)).toBe("2d");
+  });
+});
+
+describe("readableExecutionError", () => {
+  it("shows the message and status of a Kibana error body instead of raw JSON", () => {
+    expect(readableExecutionError(HTTP_ERROR_RAW)).toEqual({ text: HTTP_ERROR_READABLE, raw: HTTP_ERROR_RAW, rewritten: true });
+  });
+
+  it("takes the status from the body when the string is only JSON, and omits it when there is none", () => {
+    expect(readableExecutionError('{"statusCode":404,"error":"Not Found","message":"Rule not found"}').text).toBe(
+      "Rule not found (HTTP 404)",
+    );
+    expect(readableExecutionError('  {"message":"Agent is offline"}  ').text).toBe("Agent is offline");
+  });
+
+  it("reads Elasticsearch-style nested errors", () => {
+    const es =
+      'HTTP 403: {"error":{"root_cause":[{"type":"security_exception","reason":"root"}],"type":"security_exception","reason":"action [indices:data/write/update] is unauthorized"},"status":403}';
+    expect(readableExecutionError(es).text).toBe("action [indices:data/write/update] is unauthorized (HTTP 403)");
+    expect(readableExecutionError('{"error":{"message":"Connector quota exceeded"},"status":429}').text).toBe(
+      "Connector quota exceeded (HTTP 429)",
+    );
+  });
+
+  it("keeps what the prefix says besides the status", () => {
+    expect(readableExecutionError('Step {isolate} failed - HTTP 400: {"message":"No endpoint"}').text).toBe(
+      "Step {isolate} failed: No endpoint (HTTP 400)",
+    );
+    expect(readableExecutionError('Request failed with status code 502: {"statusCode":502,"message":"Bad gateway"}').text).toBe(
+      "Request failed with status code 502: Bad gateway",
+    );
+  });
+
+  it.each([
+    ["plain text", "Endpoint agent offline (agent-1a05df104769c426)"],
+    ["truncated JSON", 'HTTP 400: {"statusCode":400,"error":"Bad Request","message":"The host does not ha'],
+    ["invalid JSON", "HTTP 500: {not json}"],
+    ["JSON without a message", 'HTTP 400: {"statusCode":400,"error":"Bad Request"}'],
+    ["an empty message", 'HTTP 400: {"message":"  "}'],
+    ["a non-string message", 'HTTP 400: {"message":{"text":"nested"}}'],
+    ["a JSON array", 'HTTP 400: [{"message":"in an array"}]'],
+    ["many stray braces", `${"{".repeat(40)} {"message":"too far in"}`],
+    ["an empty string", ""],
+  ])("leaves %s unchanged", (_name, raw) => {
+    expect(readableExecutionError(raw)).toEqual({ text: raw, raw, rewritten: false });
+  });
+
+  it("never throws on values that are not strings", () => {
+    expect(readableExecutionError(undefined)).toEqual({ text: "", raw: "", rewritten: false });
+    expect(readableExecutionError(null).text).toBe("");
+    expect(readableExecutionError({ message: "object" }).text).toBe("object");
+    expect(readableExecutionError(42).text).toBe("42");
   });
 });
 
@@ -260,6 +360,10 @@ describe("attachment helpers", () => {
     expect(taggedAlertsState(undefined, 0)).toEqual({ kind: "empty" });
     expect(taggedAlertsState([], undefined)).toEqual({ kind: "not_loaded" });
     expect(taggedAlertsState(undefined, undefined)).toEqual({ kind: "not_loaded" });
+    // When alert lookups failed, a total of 0 proves nothing.
+    expect(taggedAlertsState([], 0, true)).toEqual({ kind: "not_loaded" });
+    expect(taggedAlertsState([], 7, true)).toEqual({ kind: "none_loaded", total: 7 });
+    expect(taggedAlertsState(["a"], 0, true)).toEqual({ kind: "loaded", loaded: 1 });
     for (const bad of [-1, Number.NaN, "7", null]) {
       expect(taggedAlertsState([], bad), String(bad)).toEqual({ kind: "not_loaded" });
     }
@@ -274,11 +378,42 @@ describe("attachment helpers", () => {
       ["investigation_subject", "Investigation subject", "other"],
       ["investigation_hypotheses", "Hypotheses", "hypotheses"],
       ["platform.proposal", "Proposal", "proposals"],
+      ["visualization", "Visualization", "other"],
       ["security.brand_new_thing", "Brand new thing", "other"],
     ]) {
       expect(attachmentTypeLabel(type), type).toBe(label);
       expect(attachmentGroup(type), type).toBe(group);
     }
+  });
+
+  it("reads a visualization attachment in Kibana's nested shape and in a flat one", () => {
+    const nested = visualizationInfo({
+      renderer: "custom_content",
+      query: "Forensics summary",
+      visualization: { template: FORENSICS_TEMPLATE, height: 1124, title: "Forensics summary" },
+    });
+    expect(nested).toMatchObject({ title: "Forensics summary", renderer: "custom_content", request: undefined });
+    expect(nested.definition).toEqual({ template: FORENSICS_TEMPLATE, height: 1124, title: "Forensics summary" });
+
+    const flat = visualizationInfo({ renderer: "custom_content", template: "<p>x</p>", height: 640, title: "Flat" });
+    expect(flat.title).toBe("Flat");
+    expect(flat.definition).toEqual({ template: "<p>x</p>", height: 640, title: "Flat" });
+
+    const chart = visualizationInfo({
+      query: "Alerts by host",
+      esql: "FROM alerts",
+      chart_type: "bar",
+      time_range: { from: "now-24h", to: "now" },
+      visualization: { layers: [] },
+      extra: 1,
+    });
+    expect(chart).toMatchObject({ request: "Alerts by host", esql: "FROM alerts", chartType: "bar", timeRange: "now-24h to now" });
+    expect(chart.knownKeys).not.toContain("extra");
+    // Shapes it cannot read stay out of the known keys, so they are still shown generically.
+    const odd = visualizationInfo({ query: { nested: true }, time_range: "last day" });
+    expect(odd.knownKeys).not.toContain("query");
+    expect(odd.knownKeys).not.toContain("time_range");
+    expect(odd.definition).toBeUndefined();
   });
 
   it("uses Kibana's wording for Attack Discovery verdicts", () => {

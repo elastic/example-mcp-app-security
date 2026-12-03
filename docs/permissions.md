@@ -5,7 +5,7 @@ This guide defines the least-privilege roles for the Elastic Security MCP app on
 - **[Quickstart](#quickstart--built-in-roles)** — assign a built-in Kibana role plus a small index-privileges add-on. Recommended for most users.
 - **[Advanced — Custom roles](#advanced--custom-roles)** — fully scripted role JSON. Use when you need to provision via API/IaC, or want finer-grained control than the built-ins offer.
 
-> **Space ID:** Kibana index patterns include a `<space-id>` segment (e.g., `.alerts-security.alerts-<space-id>`). For most deployments this is `default`. Replace `<space-id>` with your actual space ID throughout this guide. The app currently targets the `default` space.
+> **Space ID:** Kibana index patterns include a `<space-id>` segment (e.g., `.alerts-security.alerts-<space-id>`). For most deployments this is `default`. Replace `<space-id>` with your actual space ID throughout this guide. The app currently targets the `default` space, except the Alert Zero tools, which take a `spaceId`.
 
 > **Serverless:** This guide targets stateful deployments. For Elastic Cloud Serverless Security projects, see [permissions-serverless.md](./permissions-serverless.md).
 
@@ -231,7 +231,7 @@ The Alert Zero tools take a `spaceId`, so they are not limited to the `default` 
 
 - Index patterns use the Kibana space ID (e.g., `.alerts-security.alerts-default`)
 - If using a non-default space, update all index patterns in the companion role
-- The app currently targets the `default` space
+- The app currently targets the `default` space. The Alert Zero tools are the exception: they take a `spaceId`, and reading alert evidence there needs `read` on that space's alert index
 
 ### "No alerts found" but alerts exist in Kibana
 

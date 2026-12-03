@@ -25,6 +25,7 @@ import {
   getPhaseMeta,
   humanize,
   ownValue,
+  readableExecutionError,
   safeJson,
   sentenceCase,
   userLabel,
@@ -89,8 +90,19 @@ function DecisionMode({ proposal: p }: { readonly proposal: DetailProposal }) {
   }
   return (
     <span className="azd-muted" title={`decisionMode: ${p.decisionMode}`}>
+      {p.decision ? "· " : ""}
       {p.decisionMode === "manual" ? "Decided by a person" : humanize(p.decisionMode)}
     </span>
+  );
+}
+
+/** An execution error in readable form; the string as the server sent it stays in the tooltip and on All fields. */
+function ExecutionErrorText({ error }: { readonly error: string }) {
+  const { text, raw, rewritten } = readableExecutionError(error);
+  return (
+    <pre className="azd-error-text" title={rewritten ? raw : undefined}>
+      {text}
+    </pre>
   );
 }
 
@@ -118,7 +130,7 @@ function OutcomeBanner({ proposal: p }: { readonly proposal: DetailProposal }) {
         <Field label="Decided at">{p.decidedAt && <DateValue iso={p.decidedAt} />}</Field>
         <Field label="Decline reason">{reason}</Field>
         <Field label="Rationale">{p.rationale && <Markdown text={p.rationale} />}</Field>
-        <Field label="Execution error">{p.executionError && <pre className="azd-error-text">{p.executionError}</pre>}</Field>
+        <Field label="Execution error">{p.executionError && <ExecutionErrorText error={p.executionError} />}</Field>
         <Field label="Superseded by">{p.supersededBy && <ProposalRef id={p.supersededBy} />}</Field>
       </Fields>
     </div>
@@ -405,7 +417,7 @@ export function ProposalTab({ detail, investigation, assignees, onShowAllFields 
       <OutcomeBanner proposal={p} />
       {p.previousExecutionError && (
         <Callout tone="warning" title="A previous attempt at this action failed" section="Previous attempt">
-          <pre className="azd-error-text">{p.previousExecutionError}</pre>
+          <ExecutionErrorText error={p.previousExecutionError} />
         </Callout>
       )}
       <Section title="Why" section="Why">

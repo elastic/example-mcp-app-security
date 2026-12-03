@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-import React, { useCallback, useEffect, useId, useReducer, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import classNames from "classnames";
 import { useToast } from "../../../../shared/components";
 import type {
@@ -15,6 +15,7 @@ import type {
   ProposalWithMetadata,
 } from "../../../../shared/alert-zero-types";
 import { ALERT_ZERO_APP_TOOLS, type AlertZeroApi } from "../../api";
+import { useClock } from "../../clock";
 import type { LoadedProposalDetail } from "../../types";
 import { parseTime } from "../detail/helpers";
 import { ApproveDialog, type DialogError } from "./ApproveDialog";
@@ -71,23 +72,35 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** Re-render once the deadline passes so the buttons disable themselves. */
-function useDeadlineTick(expiresAt: string | undefined): void {
-  const [, tick] = useReducer((n: number) => n + 1, 0);
+/**
+ * The view's clock, brought up to date at the instant the deadline passes, so
+ * the buttons disable themselves then and every other deadline label in the
+ * view turns to "Past deadline" in the same render.
+ */
+function useClockSyncedAtDeadline(expiresAt: string | undefined): number {
+  const { now, sync } = useClock();
+  const shown = useRef(now);
+  shown.current = now;
   useEffect(() => {
     const t = parseTime(expiresAt);
     if (t === undefined) return;
     const delay = t - Date.now();
-    if (delay <= 0 || delay >= MAX_TIMER_MS) return;
-    const timer = setTimeout(tick, delay + 50);
+    if (delay <= 0) {
+      // Already past, but the clock last ticked before the deadline.
+      if (shown.current < t) sync();
+      return;
+    }
+    if (delay >= MAX_TIMER_MS) return;
+    const timer = setTimeout(sync, delay + 50);
     return () => clearTimeout(timer);
-  }, [expiresAt]);
+  }, [expiresAt, sync]);
+  return now;
 }
 
 export function DecisionBar({ loaded, reload, api, spaceId, onDecided }: DecisionBarProps) {
   const toast = useToast();
   const p = loaded.detail.proposal;
-  useDeadlineTick(p.expiresAt);
+  const now = useClockSyncedAtDeadline(p.expiresAt);
 
   const [dialog, setDialog] = useState<OpenDialog | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -302,7 +315,7 @@ export function DecisionBar({ loaded, reload, api, spaceId, onDecided }: Decisio
         </div>
       ) : null;
   } else if (!decided) {
-    const availability = decisionAvailability(loaded.detail, Date.now());
+    const availability = decisionAvailability(loaded.detail, now);
     if (availability.kind === "decide") {
       const reason = availability.disabledReason;
       const disabled = Boolean(reason);

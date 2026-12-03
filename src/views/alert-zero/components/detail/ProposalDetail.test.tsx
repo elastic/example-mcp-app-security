@@ -6,7 +6,7 @@
  */
 
 import React from "react";
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import { cleanup, render, fireEvent, waitFor, within, screen } from "@testing-library/react";
 import {
   ACTION_WORKFLOW_IDS,
@@ -18,12 +18,18 @@ import {
 import type { AlertZeroApi } from "../../api";
 import { ALERT_ZERO_APP_TOOLS } from "../../api";
 import type { ProposalDetailProps } from "../../types";
+import { ProposalCard } from "../list/ProposalCard";
 import { ActionInputView } from "./ActionInputView";
+import { VISUALIZATION_NOTE } from "./attachmentRenderers";
+import { ALERTS_NOT_LOADED_TITLE } from "./EvidenceTab";
+import { ALERT_DETAILS_NOT_LOADED } from "./primitives";
 import { coverageSections, type ProposalFieldKey } from "./fieldCoverage";
 import { formatDateTime } from "./helpers";
 import { ProposalDetail } from "./ProposalDetail";
 import {
   FULL_PROPOSAL,
+  HTTP_ERROR_RAW,
+  HTTP_ERROR_READABLE,
   SIBLING,
   TRIAGE_TAG,
   makeCurrentInvestigation,
@@ -407,7 +413,7 @@ describe("ProposalDetail — decision mode, gate and investigation status", () =
     await waitForLoaded(container);
     const outcome = section(container, "Outcome");
     expect(outcome.textContent).toContain("Approved");
-    expect(outcome.textContent).toContain("Decided by a person");
+    expect(outcome.textContent).toContain("Approved· Decided by a person");
     expect(outcome.textContent).not.toContain("Auto-approved");
   });
 
@@ -650,7 +656,7 @@ describe("ProposalDetail — evidence from current Kibana", () => {
     const api = makeApi({ investigation: makeCurrentInvestigation });
     const { container } = renderDetail(api);
     await waitForLoaded(container);
-    expect(screen.getByRole("tab", { name: /Evidence/ }).textContent).toContain("26");
+    expect(screen.getByRole("tab", { name: /Evidence/ }).textContent).toContain("29");
     openTab(/Evidence/);
     const body = container.querySelector(".azd-body") as HTMLElement;
     const card = (id: string) => body.querySelector(`[data-attachment-id="${id}"]`) as HTMLElement;
@@ -772,6 +778,222 @@ describe("ProposalDetail — evidence from current Kibana", () => {
     expect(within(truePositive).getByText("True positive")).toHaveClass("az-badge--danger");
     expect(truePositive.textContent).toContain("Rationale");
     expect(truePositive.textContent).toContain("supports the chain");
+  });
+});
+
+describe("ProposalDetail — visualization attachments", () => {
+  async function openEvidence() {
+    const { container } = renderDetail(makeApi({ investigation: makeCurrentInvestigation }));
+    await waitForLoaded(container);
+    openTab(/Evidence/);
+    const card = (id: string) => container.querySelector(`[data-attachment-id="${id}"]`) as HTMLElement;
+    return { container, card };
+  }
+
+  it("labels a visualization and says where to see it instead of dumping its template", async () => {
+    const { container, card } = await openEvidence();
+    const summary = card("forensics-summary");
+    expect(summary.querySelector(".azd-att-type")?.textContent).toBe("Visualization");
+    expect(summary.textContent).toContain("Forensics summary");
+    expect(summary.textContent).toContain("Summary card for the endpoint analysis");
+    expect(summary.textContent).toContain(VISUALIZATION_NOTE);
+    expect(summary.textContent).toContain("Custom layout");
+    // Nothing of the template is in the DOM by default: not as text, not as markup, not in an attribute.
+    for (const marker of ["forensic-template-marker", "forensic-template-body", "flat-template-marker", "<style>", "1124"]) {
+      expect(container.innerHTML, marker).not.toContain(marker);
+    }
+    expect(container.querySelector("iframe, style, .card")).toBeNull();
+
+    const flat = card("flat-visualization");
+    expect(flat.textContent).toContain("Flat layout title");
+    expect(flat.textContent).toContain(VISUALIZATION_NOTE);
+    for (const key of ["renderer", "template", "height"]) expect(flat.textContent, key).not.toContain(key);
+  });
+
+  it("keeps the template available as text behind the collapsed definition", async () => {
+    const { card } = await openEvidence();
+    const summary = card("forensics-summary");
+    fireEvent.click(within(summary).getByRole("button", { name: /Visualization definition \(raw\)/ }));
+    expect(summary.textContent).toContain("forensic-template-marker");
+    expect(summary.textContent).toContain("1124");
+    // Shown as text only: the template's elements never become DOM nodes.
+    expect(summary.querySelector("style, .card, [onclick]")).toBeNull();
+  });
+
+  it("shows what a chart visualization asks for, and any key it does not know", async () => {
+    const { card } = await openEvidence();
+    const chart = card("lens-chart");
+    for (const text of [
+      "Alerts by host",
+      "Bar",
+      "now-24h to now",
+      "FROM alerts | STATS count = COUNT(*) BY host.name",
+      VISUALIZATION_NOTE,
+      "future_viz_key",
+      "future-viz-value",
+    ]) {
+      expect(chart.textContent, text).toContain(text);
+    }
+    expect(chart.textContent).not.toContain("lens-layer-marker");
+  });
+});
+
+describe("ProposalDetail — alerts that could not be loaded", () => {
+  const ALERTS_ERROR = "The API key cannot read the alerts index of space soc-space (403).";
+
+  /** What the server sends when its alert lookups failed: no summaries, empty id lists, zero totals. */
+  function failedLookups(): AlertZeroInvestigation {
+    const base = makeCurrentInvestigation();
+    return {
+      ...base,
+      alerts: {},
+      attachmentAlertIds: { "tagged-alerts": [], "tagged-empty": [] },
+      attachmentAlertTotals: { "tagged-alerts": 0, "tagged-empty": 0 },
+      alertsTruncated: false,
+      alertsError: ALERTS_ERROR,
+    };
+  }
+
+  async function openEvidence(investigation: () => AlertZeroInvestigation) {
+    const { container } = renderDetail(makeApi({ investigation }));
+    await waitForLoaded(container);
+    openTab(/Evidence/);
+    const body = container.querySelector(".azd-body") as HTMLElement;
+    const card = (id: string) => body.querySelector(`[data-attachment-id="${id}"]`) as HTMLElement;
+    return { body, card };
+  }
+
+  it("warns once on top of the alerts evidence and never reads missing alerts as none", async () => {
+    const { body, card } = await openEvidence(failedLookups);
+    expect(within(body).getAllByText(ALERTS_ERROR)).toHaveLength(1);
+    const callout = within(body).getByText(ALERTS_NOT_LOADED_TITLE).closest(".azd-callout") as HTMLElement;
+    expect(callout).toHaveClass("azd-callout--warning");
+    const alertsGroup = body.querySelector('[data-group="alerts"]') as HTMLElement;
+    expect(alertsGroup.contains(callout)).toBe(true);
+    expect(callout.compareDocumentPosition(card("correlated-alerts-0")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    expect(body.textContent).not.toMatch(/No alerts/i);
+    expect(body.textContent).not.toContain("none were loaded");
+    for (const id of ["tagged-alerts", "tagged-empty", "tagged-unresolved"]) {
+      expect(card(id).textContent, id).toContain("The alerts carrying this tag were not loaded.");
+      expect(card(id).querySelector(".azd-count"), id).toBeNull();
+    }
+
+    // Listed ids are still shown, each marked as not loaded rather than as an unknown alert.
+    const listed = card("correlated-alerts-0");
+    for (const id of ["alert-1", "alert-2", "alert-3"]) expect(listed.textContent, id).toContain(id);
+    expect(within(listed).getAllByText(ALERT_DETAILS_NOT_LOADED)).toHaveLength(3);
+    expect(listed.textContent).not.toContain("Emotet Malware Detected");
+
+    const discovery = card("attack-discovery");
+    fireEvent.click(within(discovery).getByRole("button", { name: /Correlated alerts/ }));
+    expect(within(discovery).getByRole("button", { name: /Correlated alerts/ }).textContent).toContain("2");
+    expect(within(discovery).getAllByText(ALERT_DETAILS_NOT_LOADED)).toHaveLength(2);
+  });
+
+  it("marks only the alerts that are missing when some did load", async () => {
+    const { card } = await openEvidence(() => ({ ...makeCurrentInvestigation(), alertsError: ALERTS_ERROR }));
+    const listed = card("correlated-alerts-0");
+    expect(listed.textContent).toContain("Emotet Malware Detected");
+    expect(within(listed).getAllByText(ALERT_DETAILS_NOT_LOADED)).toHaveLength(1);
+    expect(card("tagged-alerts").querySelector(".azd-count")?.textContent).toBe("2 of 5");
+    expect(card("tagged-budget-spent").textContent).toContain("7 alerts match; none were loaded.");
+    expect(card("tagged-empty").textContent).not.toContain("No alerts carry this tag yet.");
+  });
+
+  it("puts the warning on top of the tab when no alerts group is shown", async () => {
+    const onlyDiscovery = (): AlertZeroInvestigation => {
+      const base = failedLookups();
+      return {
+        ...base,
+        conversation: {
+          ...base.conversation,
+          attachments: base.conversation.attachments.filter((a) => a.type === "security.attack_discovery"),
+        },
+      };
+    };
+    const { body } = await openEvidence(onlyDiscovery);
+    expect(body.querySelector('[data-group="alerts"]')).toBeNull();
+    expect(within(body).getAllByText(ALERTS_ERROR)).toHaveLength(1);
+    const callout = within(body).getByText(ALERTS_NOT_LOADED_TITLE).closest(".azd-callout") as HTMLElement;
+    expect(callout.compareDocumentPosition(body.querySelector("[data-group]") as HTMLElement) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("changes nothing when every lookup succeeded", async () => {
+    const { body, card } = await openEvidence(makeCurrentInvestigation);
+    expect(within(body).queryByText(ALERTS_NOT_LOADED_TITLE)).toBeNull();
+    expect(within(body).queryByText(ALERT_DETAILS_NOT_LOADED)).toBeNull();
+    expect(card("tagged-empty").textContent).toContain("No alerts carry this tag yet.");
+    // An id without a summary is still just the id, as before.
+    expect(card("correlated-alerts-0").textContent).toContain("alert-3");
+  });
+});
+
+describe("ProposalDetail — readable execution errors", () => {
+  it("shows the error's message instead of raw JSON, keeping the raw string in the tooltip and on All fields", async () => {
+    const { container } = renderDetail(
+      makeApi({ detail: detailWith({ executionError: HTTP_ERROR_RAW, previousExecutionError: HTTP_ERROR_RAW }) }),
+    );
+    await waitForLoaded(container);
+    for (const name of ["Previous attempt", "Outcome"]) {
+      const error = section(container, name).querySelector(".azd-error-text") as HTMLElement;
+      expect(error.textContent, name).toBe(HTTP_ERROR_READABLE);
+      expect(error, name).toHaveAttribute("title", HTTP_ERROR_RAW);
+      expect(section(container, name).textContent, name).not.toContain("statusCode");
+    }
+
+    openTab(/All fields/);
+    const body = container.querySelector(".azd-body") as HTMLElement;
+    expect(body.textContent).toContain(HTTP_ERROR_RAW);
+  });
+
+  it("leaves a plain-text error as it is, without a tooltip", async () => {
+    const { container } = renderDetail(makeApi());
+    await waitForLoaded(container);
+    const error = section(container, "Previous attempt").querySelector(".azd-error-text") as HTMLElement;
+    expect(error.textContent).toBe("Timeout contacting Fleet server");
+    expect(error).not.toHaveAttribute("title");
+  });
+});
+
+describe("deadline wording — queue card and detail header", () => {
+  const NOW = Date.parse("2026-12-03T12:00:00.000Z");
+  const SECOND = 1000;
+  const MINUTE = 60 * SECOND;
+  const HOUR = 60 * MINUTE;
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each([
+    ["2h32m", 2 * HOUR + 32 * MINUTE, "Expires in 2h"],
+    ["23h59m", 23 * HOUR + 59 * MINUTE, "Expires in 23h"],
+    ["24h", 24 * HOUR, "Expires in 24h"],
+    ["47h59m", 47 * HOUR + 59 * MINUTE, "Expires in 47h"],
+    ["48h", 48 * HOUR, "Expires in 2d"],
+    ["59s", 59 * SECOND, "Expires in <1m"],
+  ])("renders the same label in both for a proposal with %s left", (_name, left, expected) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    const card = toProposalCard({
+      ...FULL_PROPOSAL,
+      ...AWAITING,
+      expiresAt: new Date(NOW + left).toISOString(),
+    });
+    const label = (el: Element | null) => /Expires in (?:<1m|\d+[mhd])|Past deadline/.exec(el?.textContent ?? "")?.[0];
+
+    const queue = render(<ProposalCard card={card} selected={false} onSelect={() => {}} />);
+    const onCard = label(queue.container.querySelector(".az-card-meta-main"));
+    queue.unmount();
+
+    const api = makeApi();
+    api.callTool.mockImplementation(() => new Promise(() => {}));
+    const { container } = renderDetail(api, { card });
+    const inHeader = label(section(container, "Header").querySelector(".azd-caption"));
+
+    expect(onCard).toBe(expected);
+    expect(inHeader).toBe(expected);
   });
 });
 

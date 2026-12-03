@@ -107,6 +107,8 @@ in the record, not in general knowledge:
   (`alertsTruncated`, with an `alertsNote` that explains it), and `attachmentAlertTotals` gives how many alerts
   match each attachment's tag. When the list is truncated, say you saw a sample, and take the number of affected
   alerts from `actionInput` or the totals, not from the size of the sample.
+- **Alert evidence can fail to load.** If the digest carries `alertsError`, the alerts were not loaded (usually
+  the API key can't read that space's alerts index). Relay the message, and do not say there are no alerts.
 - **History**: `revisionChain` (was it revised; `previousExecutionError` from a failed attempt) and `siblings`
   (what else was proposed on this investigation, and what was already approved or declined).
 - **Who decided, and how**: `decision`, `decisionMode`, `decidedBy`, `decidedAt`. See

@@ -127,8 +127,13 @@ export interface InvestigationDigest {
   readonly attachmentAlertIds?: Record<string, readonly string[]>;
   /** Attachment id → how many alerts its tags match in total; more than its `attachmentAlertIds` when only some were loaded. */
   readonly attachmentAlertTotals?: Record<string, number>;
+  /** Why alerts could not be loaded. When set, an alert missing from `alerts` was not loaded; it may well exist. */
+  readonly alertsError?: string;
   readonly alertsTruncated?: true;
-  /** Present with `alertsTruncated`: how many alerts are loaded, and "N of M" per partially loaded attachment. */
+  /**
+   * Present with `alertsTruncated` or `alertsError`: how many alerts are
+   * loaded, and "N of M" per partially loaded attachment.
+   */
   readonly alertsNote?: string;
   readonly summarized: string;
 }
@@ -168,30 +173,33 @@ function summarizeRevision(p: ProposalWithMetadata): ProposalRevisionSummary {
 }
 
 /**
- * What `alertsTruncated` means for this investigation: how many alerts are
- * loaded and, for each attachment whose tags match more than were loaded,
- * "N of M".
+ * Why `alerts` is incomplete for this investigation: how many alerts are
+ * loaded, that some could not be loaded when a lookup failed, and "N of M"
+ * for each attachment whose tags match more than were loaded.
  */
-function describeTruncatedAlerts(
-  loaded: number,
-  attachmentAlertIds: AlertZeroInvestigation["attachmentAlertIds"],
-  attachmentAlertTotals: AlertZeroInvestigation["attachmentAlertTotals"],
-): string {
+function describePartialAlerts(investigation: AlertZeroInvestigation): string {
+  const { alerts, attachmentAlertIds, attachmentAlertTotals, alertsError } = investigation;
+  const loaded = Object.keys(alerts).length;
   const partial = Object.entries(attachmentAlertTotals ?? {})
     .map(([id, total]) => ({ id, total, loaded: attachmentAlertIds?.[id]?.length ?? 0 }))
     .filter((a) => a.total > a.loaded)
     .map((a) => `${a.loaded} of ${a.total} for attachment ${a.id}`);
+  const causes = [
+    ...(alertsError ? ["some could not be loaded (see `alertsError`)"] : []),
+    ...(partial.length > 0
+      ? [`of the alerts referenced by tag, the most recent ${partial.join(", ")} are loaded`]
+      : []),
+  ];
   return (
     `\`alerts\` holds ${loaded} alert${loaded === 1 ? "" : "s"}, not every alert linked to this investigation` +
-    (partial.length > 0
-      ? `: of the alerts referenced by tag, the most recent ${partial.join(", ")} are loaded`
-      : "") +
-    ". Counts and conclusions drawn from `alerts` are partial."
+    (causes.length > 0 ? `: ${causes.join("; ")}` : "") +
+    ". Counts and conclusions drawn from `alerts` are partial." +
+    (alertsError ? " An alert missing from `alerts` was not loaded; that is not evidence it doesn't exist." : "")
   );
 }
 
 function digestInvestigation(investigation: AlertZeroInvestigation): InvestigationDigest {
-  const { conversation, assignees, alerts, attachmentAlertIds, attachmentAlertTotals, alertsTruncated } =
+  const { conversation, assignees, alerts, attachmentAlertIds, attachmentAlertTotals, alertsTruncated, alertsError } =
     investigation;
   const events = conversation.events ?? [];
   return {
@@ -263,12 +271,9 @@ function digestInvestigation(investigation: AlertZeroInvestigation): Investigati
     alerts,
     ...(attachmentAlertIds ? { attachmentAlertIds } : {}),
     ...(attachmentAlertTotals ? { attachmentAlertTotals } : {}),
-    ...(alertsTruncated
-      ? {
-          alertsTruncated: true as const,
-          alertsNote: describeTruncatedAlerts(Object.keys(alerts).length, attachmentAlertIds, attachmentAlertTotals),
-        }
-      : {}),
+    ...(alertsError ? { alertsError } : {}),
+    ...(alertsTruncated ? { alertsTruncated: true as const } : {}),
+    ...(alertsTruncated || alertsError ? { alertsNote: describePartialAlerts(investigation) } : {}),
     summarized:
       "Reasoning text, tool-call results and long attachment bodies are summarized here (marked where truncated); " +
       "the interactive view and the Agent Builder chat show them in full.",
@@ -336,7 +341,7 @@ export function registerAlertZeroTools(server: McpServer, deps: AlertZeroToolDep
     {
       title: "Get Alert Zero Proposal",
       description:
-        "Get everything about one Alert Zero proposal: the full record (comment, action input, action metadata), its revision history, other proposals on the same investigation, current rule state for rule actions, and a digest of the investigation's agent activity, attachments and alerts (those attached by id and those linked to the investigation by alert tag; alertsTruncated marks a partial list). Use when the user asks why Alert Zero proposed something or what a specific proposal would do, or before advising whether to approve or decline it. This tool cannot approve or decline; only the user can, from the review-alert-zero-proposals view.",
+        "Get everything about one Alert Zero proposal: the full record (comment, action input, action metadata), its revision history, other proposals on the same investigation, current rule state for rule actions, and a digest of the investigation's agent activity, attachments and alerts (those attached by id and those linked to the investigation by alert tag; alertsTruncated marks a partial list, alertsError says when alerts could not be loaded, which is not the same as there being none). Use when the user asks why Alert Zero proposed something or what a specific proposal would do, or before advising whether to approve or decline it. This tool cannot approve or decline; only the user can, from the review-alert-zero-proposals view.",
       inputSchema: {
         proposalId: z.string().describe("Proposal id"),
         spaceId: spaceIdSchema,

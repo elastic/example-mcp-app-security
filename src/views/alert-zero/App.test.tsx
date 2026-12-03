@@ -5,8 +5,8 @@
  * 2.0.
  */
 
-import { describe, it, expect, vi } from "vitest";
-import { render, fireEvent, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, it, expect, vi } from "vitest";
+import { act, render, fireEvent, waitFor, within } from "@testing-library/react";
 import type { App as McpApp } from "@modelcontextprotocol/ext-apps";
 import { McpAppContext, type McpAppContextValue } from "../../shared/hooks/McpAppContext.js";
 import type { McpAppBootstrapState } from "../../shared/mcp-app-bootstrap.js";
@@ -199,6 +199,58 @@ describe("Alert Zero AppContent — bootstrap", () => {
 
     fireEvent.click(within(getByRole("group", { name: "Group by" })).getByRole("button", { name: "Investigation" }));
     expect(getAllByText("Investigation closed")).toHaveLength(1);
+  });
+});
+
+describe("Alert Zero AppContent — shared clock", () => {
+  const NOW = Date.parse("2026-12-03T12:00:00.000Z");
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function renderAt(expiresInMs: number) {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const payload = listResult({
+      proposals: [card({ id: "p1", category: "respond", expiresAt: new Date(NOW + expiresInMs).toISOString() })],
+    });
+    const app = makeApp(() => toolResult(payload));
+    const ctx = makeContext(app, { status: "ready", envelope: createMcpAppBootstrap("alert-zero", payload) });
+    return renderAppContent(ctx);
+  }
+
+  it("rewords a card's deadline as time passes, without any interaction", () => {
+    const { getByText, queryByText } = renderAt(26 * 60_000 + 10_000);
+    expect(getByText("Expires in 26m")).toBeTruthy();
+
+    act(() => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(queryByText("Expires in 26m")).toBeNull();
+    expect(getByText("Expires in 25m")).toBeTruthy();
+  });
+
+  it("words freshly loaded data against the current time, not the last tick", async () => {
+    const { getByText, getByRole } = renderAt(26 * 60_000 + 10_000);
+    vi.setSystemTime(NOW + 20_000);
+    expect(getByText("Expires in 26m")).toBeTruthy();
+
+    fireEvent.click(getByRole("button", { name: "Refresh" }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(getByText("Expires in 25m")).toBeTruthy();
+  });
+
+  it("stops its clock when the view unmounts", () => {
+    const { unmount } = renderAt(26 * 60_000);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    const clear = vi.spyOn(globalThis, "clearInterval");
+    unmount();
+    expect(clear).toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    clear.mockRestore();
   });
 });
 

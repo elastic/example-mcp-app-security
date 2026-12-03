@@ -13,6 +13,7 @@ import {
   type ProposalImpact,
   type ResolvedUser,
 } from "../../../../shared/alert-zero-types";
+import { expiryLabel } from "../detail/helpers";
 
 export type BadgeTone = "danger" | "warning" | "primary" | "success" | "default" | "hollow";
 export type CategoryBucket = AlertZeroCategory | "other";
@@ -136,17 +137,7 @@ export function groupProposals(
   });
 }
 
-const MINUTE = 60_000;
-const HOUR = 60 * MINUTE;
-const DAY = 24 * HOUR;
-
-function formatRemaining(ms: number): string {
-  const mins = Math.max(1, Math.floor(ms / MINUTE));
-  if (mins < 60) return `${mins}m`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h`;
-  return `${Math.floor(hrs / 24)}d`;
-}
+const DAY = 24 * 60 * 60_000;
 
 export type ExpiryTone = "danger" | "warning" | "muted";
 
@@ -162,9 +153,11 @@ export function expiryInfo(expiresAt: string | undefined, now: number = Date.now
   if (Number.isNaN(at)) return null;
   const when = new Date(at).toLocaleString();
   const remaining = at - now;
-  if (remaining <= 0) return { label: "Past deadline", tone: "danger", title: `Deadline was ${when}` };
+  // Same wording as the detail header (`deadlineLabel`): both go through `expiryLabel`.
+  const label = expiryLabel(at, now);
+  if (remaining <= 0) return { label, tone: "danger", title: `Deadline was ${when}` };
   return {
-    label: `Expires in ${formatRemaining(remaining)}`,
+    label,
     tone: remaining < DAY ? "warning" : "muted",
     title: `Expires ${when}`,
   };

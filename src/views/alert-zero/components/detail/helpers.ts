@@ -56,7 +56,7 @@ const PHASE_META: Record<Exclude<ProposalPhase, "unknown">, PhaseMeta> = {
     hint: "A newer revision of this proposal replaced it.",
   },
   approved_no_action: {
-    label: "Approved – no action",
+    label: "Approved — no action",
     tone: "default",
     banner: "Approved — no action to run",
   },
@@ -191,19 +191,33 @@ export function formatTime(iso: string | undefined): string {
   return new Date(t).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
-function spanLabel(ms: number): string {
-  const mins = Math.round(ms / 60000);
-  if (mins < 60) return `${Math.max(mins, 1)}m`;
-  const hrs = Math.round(mins / 60);
+/**
+ * Time left before a deadline, never overstated (floored): `<1m`, then minutes
+ * below 1h, hours below 48h (`36h`, not `1d`), days from 48h.
+ */
+export function timeLeftLabel(ms: number): string {
+  const mins = Math.floor(ms / 60_000);
+  if (mins < 1) return "<1m";
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
   if (hrs < 48) return `${hrs}h`;
-  return `${Math.round(hrs / 24)}d`;
+  return `${Math.floor(hrs / 24)}d`;
+}
+
+/**
+ * `Expires in 2h` / `Past deadline`. The one wording for a proposal's deadline:
+ * the queue card (`expiryInfo`) and the detail header (`deadlineLabel`) both
+ * call this, so they cannot disagree about the same moment.
+ */
+export function expiryLabel(expiresAtMs: number, now: number): string {
+  return expiresAtMs <= now ? "Past deadline" : `Expires in ${timeLeftLabel(expiresAtMs - now)}`;
 }
 
 /** Header caption deadline: `Expires in 3h` / `Past deadline`, or undefined without a deadline. */
 export function deadlineLabel(expiresAt: string | undefined, now = Date.now()): string | undefined {
   const t = parseTime(expiresAt);
   if (t === undefined) return expiresAt ? `Expires ${expiresAt}` : undefined;
-  return t <= now ? "Past deadline" : `Expires in ${spanLabel(t - now)}`;
+  return expiryLabel(t, now);
 }
 
 export function formatDuration(ms: unknown): string | undefined {
@@ -281,6 +295,76 @@ export function severityColor(severity: string | undefined): string {
       return "var(--severity-low)";
     default:
       return "var(--border)";
+  }
+}
+
+export interface ReadableError {
+  /** What to show: the error's own message when one could be read, else the raw string. */
+  readonly text: string;
+  /** The string exactly as the server sent it. */
+  readonly raw: string;
+  /** True when `text` differs from `raw`, so the raw string is worth keeping at hand. */
+  readonly rewritten: boolean;
+}
+
+const HTTP_STATUS_TOKEN = /\bHTTP\s+(\d{3})\b/i;
+/** Enough to step over braces in a prefix; error strings are capped at a few KB. */
+const MAX_JSON_START_ATTEMPTS = 8;
+
+function httpStatus(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599 ? value : undefined;
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+/** `message` of a Kibana error body, else `error.reason` / `error.message` of an Elasticsearch-style one. */
+function errorBodyMessage(body: Record<string, unknown>): string | undefined {
+  const message = nonEmptyString(body.message);
+  if (message) return message;
+  return isRecord(body.error) ? (nonEmptyString(body.error.reason) ?? nonEmptyString(body.error.message)) : undefined;
+}
+
+/** Split `text` into what precedes a trailing JSON object and that object, when it ends with one. */
+function trailingJsonObject(text: string): { prefix: string; body: Record<string, unknown> } | undefined {
+  if (!text.endsWith("}")) return undefined;
+  let start = text.indexOf("{");
+  for (let attempt = 0; start >= 0 && attempt < MAX_JSON_START_ATTEMPTS; attempt++) {
+    try {
+      const body: unknown = JSON.parse(text.slice(start));
+      if (isRecord(body)) return { prefix: text.slice(0, start), body };
+    } catch {
+      // Not JSON from this brace; try the next one.
+    }
+    start = text.indexOf("{", start + 1);
+  }
+  return undefined;
+}
+
+/**
+ * Readable form of an execution error. Action workflows report failures as
+ * `HTTP 400: {"statusCode":400,"error":"Bad Request","message":"…"}`; this
+ * shows `… (HTTP 400)` instead. Anything it cannot read (plain text, cut-off
+ * or invalid JSON, a body without a message) comes back unchanged. Never throws.
+ */
+export function readableExecutionError(value: unknown): ReadableError {
+  const raw = typeof value === "string" ? value : value === undefined || value === null ? "" : safeJson(value, 0);
+  const unchanged: ReadableError = { text: raw, raw, rewritten: false };
+  try {
+    const found = trailingJsonObject(raw.trim());
+    const message = found && errorBodyMessage(found.body);
+    if (!found || !message) return unchanged;
+    const status =
+      httpStatus(Number(HTTP_STATUS_TOKEN.exec(found.prefix)?.[1])) ??
+      httpStatus(found.body.statusCode) ??
+      httpStatus(found.body.status);
+    // Whatever the prefix says besides the status (e.g. which step failed) is kept in front.
+    const lead = found.prefix.replace(HTTP_STATUS_TOKEN, "").replace(/^[\s:,;–—-]+|[\s:,;–—-]+$/g, "");
+    const suffix = status !== undefined && !lead.includes(String(status)) ? ` (HTTP ${status})` : "";
+    return { text: `${lead ? `${lead}: ` : ""}${message}${suffix}`, raw, rewritten: true };
+  } catch {
+    return unchanged;
   }
 }
 

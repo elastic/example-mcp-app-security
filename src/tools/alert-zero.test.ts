@@ -679,6 +679,77 @@ describe("buildProposalDigest", () => {
     );
   });
 
+  describe("alerts that could not be loaded", () => {
+    const ALERTS_ERROR =
+      'The API key can\'t read the alerts index for space "default" (.alerts-security.alerts-default), ' +
+      "so the alerts behind this investigation were not loaded. Grant it the read index privilege on that index.";
+
+    it("carries alertsError next to alerts, with a note that missing doesn't mean none", () => {
+      const digest = buildProposalDigest(makeDetail(), {
+        ...makeInvestigation(),
+        alerts: {},
+        alertsError: ALERTS_ERROR,
+      }).investigation;
+
+      expect(digest?.alerts).toEqual({});
+      expect(digest?.alertsError).toBe(ALERTS_ERROR);
+      expect(digest).not.toHaveProperty("alertsTruncated");
+      expect(digest?.alertsNote).toBe(
+        "`alerts` holds 0 alerts, not every alert linked to this investigation: " +
+          "some could not be loaded (see `alertsError`). " +
+          "Counts and conclusions drawn from `alerts` are partial. " +
+          "An alert missing from `alerts` was not loaded; that is not evidence it doesn't exist."
+      );
+    });
+
+    it("explains both causes when alerts are truncated and a lookup failed", () => {
+      const digest = buildProposalDigest(makeDetail(), {
+        ...makeInvestigation(),
+        attachmentAlertIds: { "att-partial": ["alert-1"] },
+        attachmentAlertTotals: { "att-partial": 412 },
+        alertsTruncated: true,
+        alertsError: "The alerts behind this investigation could not be loaded: es down.",
+      }).investigation;
+
+      expect(digest?.alertsTruncated).toBe(true);
+      expect(digest?.alertsError).toBe("The alerts behind this investigation could not be loaded: es down.");
+      expect(digest?.alertsNote).toBe(
+        "`alerts` holds 1 alert, not every alert linked to this investigation: " +
+          "some could not be loaded (see `alertsError`); " +
+          "of the alerts referenced by tag, the most recent 1 of 412 for attachment att-partial are loaded. " +
+          "Counts and conclusions drawn from `alerts` are partial. " +
+          "An alert missing from `alerts` was not loaded; that is not evidence it doesn't exist."
+      );
+    });
+
+    it("reaches the model through get-alert-zero-proposal", async () => {
+      const server = createMockMcpServer();
+      const alertZeroService = createMockAlertZeroService(KIBANA_URL);
+      vi.spyOn(fs, "existsSync").mockReturnValue(false);
+      registerAlertZeroTools(server as unknown as McpServer, { alertZeroService, analytics: noopAnalyticsClient });
+      vi.mocked(alertZeroService.getProposalDetail).mockResolvedValueOnce(makeDetail());
+      vi.mocked(alertZeroService.getInvestigation).mockResolvedValueOnce({
+        ...makeInvestigation(),
+        alerts: {},
+        alertsError: ALERTS_ERROR,
+      });
+
+      const out = await server.tool("get-alert-zero-proposal").callback({ proposalId: "p-1" });
+
+      const body = parseToolText<ProposalDigest>(out);
+      expect(body.investigation?.alerts).toEqual({});
+      expect(body.investigation?.alertsError).toBe(ALERTS_ERROR);
+      expect(body.investigation?.alertsNote).toContain("was not loaded");
+    });
+
+    it("says nothing about failed lookups when there were none", () => {
+      const digest = buildProposalDigest(makeDetail(), makeInvestigation()).investigation;
+
+      expect(digest).not.toHaveProperty("alertsError");
+      expect(digest).not.toHaveProperty("alertsNote");
+    });
+  });
+
   it("omits the tag fields for an investigation without tag-referenced alerts", () => {
     const digest = buildProposalDigest(makeDetail(), makeInvestigation()).investigation;
 

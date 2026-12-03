@@ -39,6 +39,7 @@ import { createStderrLogger, type Logger } from "../../shared/logger.js";
 import {
   ALERT_ZERO_ENABLED_SETTING as ALERT_ZERO_SETTING,
   MAX_INVESTIGATION_IDS_PER_CALL,
+  alertsIndexForSpace,
   type AlertZeroClient,
   type KibanaCapabilities,
   type KibanaSpace,
@@ -86,6 +87,17 @@ const DECISION_POLL_INTERVAL_MS = 750;
  * few seconds after the decide route responds (3 to 7 s observed).
  */
 const DECISION_POLL_TIMEOUT_MS = 20_000;
+/** One read-back request, so a request that hangs can't use up the whole window. */
+const DECISION_READ_TIMEOUT_MS = 5_000;
+/** Reading the stored `actionInput` before an approval that was sent without one. */
+const DECISION_PRE_READ_TIMEOUT_MS = 10_000;
+/**
+ * Longest an approve or dismiss call may take, start to finish. MCP hosts give
+ * up on a tool call after 60 s by default, and would then report a timeout for
+ * a decision that was sent. The decide request keeps the client's own timeout
+ * (30 s); the read-back gets what is left, at most the window above.
+ */
+const DECISION_CALL_BUDGET_MS = 50_000;
 
 const SECURITY_SOLUTION_VIEW_REMEDIATION =
   "Use a space with the Security solution view (Stack Management → Spaces), " +
@@ -139,6 +151,15 @@ type StatusFields = Pick<AlertZeroStatus, "state" | "reason" | "remediation" | "
   readonly queueListable?: true;
 };
 
+/** Rejects with `message` once `ms` have passed, whatever became of the request itself. */
+function withTimeout<T>(request: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expiry = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new KibanaHttpError(message)), ms);
+  });
+  return Promise.race([request, expiry]).finally(() => clearTimeout(timer));
+}
+
 function statusOf(err: unknown): number | undefined {
   return err instanceof KibanaHttpError ? err.status : undefined;
 }
@@ -150,6 +171,71 @@ function readableError(err: unknown): string {
     if (typeof message === "string" && message.trim()) return message;
   }
   return err instanceof Error ? err.message : String(err);
+}
+
+const ALERT_LOOKUP_DETAIL_MAX = 300;
+
+/**
+ * An Elasticsearch failure as the transport reports it:
+ * `Elasticsearch [cluster] <status|network>: <response body or cause>`.
+ */
+function parseEsError(err: unknown): { status: string; type?: string; reason: string } | undefined {
+  const match = /^Elasticsearch \[[^\]]*\] (\w+): ([\s\S]*)$/.exec(err instanceof Error ? err.message : String(err));
+  if (!match) return undefined;
+  const [, status, detail] = match;
+  let body: unknown;
+  try {
+    body = JSON.parse(detail);
+  } catch {
+    body = detail;
+  }
+  if (typeof body === "string") return { status, reason: body };
+  const error = (body as { error?: unknown } | null)?.error;
+  if (typeof error === "string") return { status, reason: error };
+  const { type, reason } = (error ?? {}) as { type?: unknown; reason?: unknown };
+  return {
+    status,
+    ...(typeof type === "string" ? { type } : {}),
+    // The transport sends `{}` when Elasticsearch gave it nothing to report.
+    reason: typeof reason === "string" && reason ? reason : detail === "{}" ? "" : detail,
+  };
+}
+
+/** Elasticsearch (or Kibana) refused the lookup for lack of privileges, as opposed to failing. */
+function isAuthorizationError(err: unknown): boolean {
+  if (statusOf(err) === 403) return true;
+  const es = parseEsError(err);
+  if (!es) return false;
+  // A 401 `security_exception` is a rejected key, not a missing privilege.
+  return es.status === "403" || (es.type === "security_exception" && es.status !== "401");
+}
+
+function tidyDetail(text: string): string {
+  return text.replace(/\s+/g, " ").trim().replace(/[.\s]+$/, "");
+}
+
+function alertsIndexUnreadable(spaceId: string): string {
+  return (
+    `The API key can't read the alerts index for space "${spaceId}" (${alertsIndexForSpace(spaceId)}), ` +
+    "so the alerts behind this investigation were not loaded. Grant it the read index privilege on that index."
+  );
+}
+
+/** Why alerts could not be loaded, as one sentence for an analyst. */
+function describeAlertsFailure(err: unknown, spaceId: string): string {
+  if (isAuthorizationError(err)) return alertsIndexUnreadable(spaceId);
+  const es = parseEsError(err);
+  let detail: string;
+  if (es) {
+    // The cause can be empty (a refused connection reports none): no empty parentheses then.
+    const reason = tidyDetail(es.reason);
+    const what = es.status === "network" ? "Elasticsearch couldn't be reached" : `Elasticsearch answered ${es.status}`;
+    detail = reason ? `${what} (${reason})` : what;
+  } else {
+    detail = tidyDetail(readableError(err)) || "unknown error";
+  }
+  const bounded = detail.length > ALERT_LOOKUP_DETAIL_MAX ? `${detail.slice(0, ALERT_LOOKUP_DETAIL_MAX)}…` : detail;
+  return `The alerts behind this investigation could not be loaded: ${bounded}.`;
 }
 
 /** The transport keeps only `err.message`, which is empty for Node's dual-stack `ECONNREFUSED`. */
@@ -473,8 +559,10 @@ export class AlertZeroService implements AlertZeroServiceApi {
         return {
           ...state(
             "missing_privileges",
-            "The API key can list Alert Zero proposals but can't read the investigations behind them: " +
-              "its role lacks Agent Builder (Read).",
+            // The capability is also off when the space hides the feature, while the API still answers.
+            "The API key may not be able to read the investigations behind Alert Zero proposals: " +
+              `Agent Builder isn't visible to it in space "${spaceId}" ` +
+              "(its role lacks Agent Builder (Read), or the space hides the feature).",
             PRIVILEGES_REMEDIATION
           ),
           queueListable: true,
@@ -872,7 +960,7 @@ export class AlertZeroService implements AlertZeroServiceApi {
     const assigneeUids = normalizeAssignees(conversation.metadata?.assignees);
     const [users, enriched] = await Promise.all([
       this.resolveUsers(assigneeUids, spaceId),
-      this.enrichAlerts(conversation.attachments),
+      this.enrichAlerts(conversation.attachments, spaceId),
     ]);
 
     return {
@@ -883,6 +971,7 @@ export class AlertZeroService implements AlertZeroServiceApi {
         ? { attachmentAlertIds: enriched.attachmentAlertIds, attachmentAlertTotals: enriched.attachmentAlertTotals }
         : {}),
       ...(enriched.truncated ? { alertsTruncated: true } : {}),
+      ...(enriched.error ? { alertsError: enriched.error } : {}),
       links: this.links(spaceId, conversationId, conversation.agent_id),
     };
   }
@@ -891,17 +980,31 @@ export class AlertZeroService implements AlertZeroServiceApi {
    * Loads the alerts behind `security.alerts` and `security.attack_discovery`
    * attachments: the ones listed by id first, then the ones a `security.alerts`
    * attachment references by workflow tag, within one overall budget of
-   * {@link MAX_ENRICHED_ALERTS}. Each lookup is fail-soft.
+   * {@link MAX_ENRICHED_ALERTS}. Each lookup is fail-soft: a failed one loads
+   * nothing and is reported in `error`, so "not loaded" isn't read as "none".
    *
    * A tag-referenced attachment whose search succeeded gets an entry in both
    * `attachmentAlertIds` (the alerts loaded, possibly none once the budget is
-   * spent) and `attachmentAlertTotals` (every alert its tags match).
+   * spent) and `attachmentAlertTotals` (every alert its tags match). One whose
+   * search failed gets an entry in neither.
+   *
+   * The searches answer "no hits", not an error, for an index the API key may
+   * not read. So when no lookup failed but a listed alert wasn't found or a
+   * tag matched nothing, the key's privilege on the space's alerts index is
+   * checked once: without it, that is reported in `error` and the tag
+   * attachments that matched nothing lose their entries (as they do when a
+   * lookup was refused outright).
    */
-  private async enrichAlerts(attachments: readonly ConversationAttachment[]): Promise<{
+  private async enrichAlerts(
+    attachments: readonly ConversationAttachment[],
+    spaceId: string
+  ): Promise<{
     alerts: Record<string, EnrichedAlert>;
     attachmentAlertIds: Record<string, string[]>;
     attachmentAlertTotals: Record<string, number>;
     truncated: boolean;
+    /** One sentence on why a lookup failed; a missing privilege is preferred over other failures. */
+    error?: string;
   }> {
     const listedIds = new Set<string>();
     // One search per distinct tag set, shared by every attachment that has it.
@@ -925,7 +1028,10 @@ export class AlertZeroService implements AlertZeroServiceApi {
     const run = [...searches.values()].slice(0, MAX_TAG_SEARCHES);
     let truncated = listedIds.size > ids.length || searches.size > run.length;
 
-    const alerts = await this.fetchAlertsByIds(ids);
+    const failures: unknown[] = [];
+    const byId = await this.fetchAlertsByIds(ids);
+    const { alerts } = byId;
+    if ("failure" in byId) failures.push(byId.failure);
 
     // The searches run together, so each may ask for all that is left of the
     // budget; what they return is then admitted in attachment order until it
@@ -945,6 +1051,7 @@ export class AlertZeroService implements AlertZeroServiceApi {
       const { tags, attachmentIds } = run[i];
       if (result.status === "rejected") {
         this.logger.warn(`Alert Zero: couldn't load the alerts tagged ${tags.join(", ")}: ${readableError(result.reason)}`);
+        failures.push(result.reason);
         return;
       }
       const hits = Array.isArray(result.value?.hits) ? result.value.hits : [];
@@ -964,16 +1071,56 @@ export class AlertZeroService implements AlertZeroServiceApi {
         attachmentAlertTotals[attachmentId] = total;
       }
     });
-    return { alerts, attachmentAlertIds, attachmentAlertTotals, truncated };
+    let error: string | undefined;
+    let unreadable = false;
+    if (failures.length > 0) {
+      const refused = failures.find(isAuthorizationError);
+      error = describeAlertsFailure(refused ?? failures[0], spaceId);
+      unreadable = refused !== undefined;
+    } else {
+      const short = ids.some((id) => !alerts[id]) || Object.values(attachmentAlertTotals).some((total) => total === 0);
+      unreadable = short && (await this.cannotReadAlertsIndex(spaceId));
+      if (unreadable) error = alertsIndexUnreadable(spaceId);
+    }
+    if (unreadable) {
+      // "No alerts carry this tag" isn't known: the search couldn't see the index.
+      for (const [attachmentId, total] of Object.entries(attachmentAlertTotals)) {
+        if (total > 0) continue;
+        delete attachmentAlertIds[attachmentId];
+        delete attachmentAlertTotals[attachmentId];
+      }
+    }
+    return { alerts, attachmentAlertIds, attachmentAlertTotals, truncated, ...(error ? { error } : {}) };
+  }
+
+  /** True only on a definite answer; a check that fails or answers something else settles nothing. */
+  private async cannotReadAlertsIndex(spaceId: string): Promise<boolean> {
+    try {
+      const canRead = await this.client.canReadAlertsIndex(spaceId);
+      if (canRead === undefined) {
+        this.logger.warn(
+          `Alert Zero: Elasticsearch didn't say whether the API key can read ${alertsIndexForSpace(spaceId)}`
+        );
+      }
+      return canRead === false;
+    } catch (e) {
+      this.logger.warn(
+        `Alert Zero: couldn't check the API key's privileges on ${alertsIndexForSpace(spaceId)}: ${readableError(e)}`
+      );
+      return false;
+    }
   }
 
   /**
    * Attachment alert ids are ES `_id`s (`<hash>:<rule execution uuid>` for
    * Defend-derived alerts). The pre-colon form is queried too so ids recorded
    * either way still resolve; hits are keyed back to the attachment's id.
+   * A failed search loads nothing and is returned as `failure`.
    */
-  private async fetchAlertsByIds(ids: readonly string[]): Promise<Record<string, EnrichedAlert>> {
-    if (ids.length === 0) return {};
+  private async fetchAlertsByIds(
+    ids: readonly string[]
+  ): Promise<{ alerts: Record<string, EnrichedAlert>; failure?: unknown }> {
+    if (ids.length === 0) return { alerts: {} };
 
     const byQueryId = new Map<string, string[]>();
     const addAlias = (queryId: string, original: string): void => {
@@ -1000,9 +1147,9 @@ export class AlertZeroService implements AlertZeroServiceApi {
       }
     } catch (e) {
       this.logger.warn(`Alert Zero: couldn't enrich ${ids.length} alert(s): ${readableError(e)}`);
-      return {};
+      return { alerts: {}, failure: e };
     }
-    return alerts;
+    return { alerts };
   }
 
   private links(spaceId: string, conversationId: string, agentId?: string): AlertZeroLinks {
@@ -1022,10 +1169,21 @@ export class AlertZeroService implements AlertZeroServiceApi {
     readonly actionInput?: Record<string, unknown>;
     readonly rationale?: string;
   }): Promise<AlertZeroDecisionResult> {
+    const startedAt = Date.now();
     let response: ProposalWithMetadata | undefined;
     try {
       // The server rejects an approval (409) unless `actionInput` deep-equals the stored one.
-      const input = actionInput ?? (await this.client.getProposal(proposalId, spaceId)).actionInput;
+      const input =
+        actionInput ??
+        (
+          await this.readProposal(
+            proposalId,
+            spaceId,
+            DECISION_PRE_READ_TIMEOUT_MS,
+            `Kibana didn't answer within ${DECISION_PRE_READ_TIMEOUT_MS / 1000} s when reading the proposal, ` +
+              "so the approval was not sent."
+          )
+        ).actionInput;
       response = await this.client.approveProposal(
         proposalId,
         { ...(input !== undefined ? { actionInput: input } : {}), ...(rationale ? { rationale } : {}) },
@@ -1034,7 +1192,7 @@ export class AlertZeroService implements AlertZeroServiceApi {
     } catch (e) {
       return this.decisionError(e);
     }
-    return this.confirmDecision(proposalId, spaceId, response);
+    return this.confirmDecision(proposalId, spaceId, response, startedAt);
   }
 
   async dismissProposal({
@@ -1061,6 +1219,7 @@ export class AlertZeroService implements AlertZeroServiceApi {
         error: 'A rationale is required when the dismiss reason is "other".',
       };
     }
+    const startedAt = Date.now();
     let response: ProposalWithMetadata | undefined;
     try {
       response = await this.client.dismissProposal(
@@ -1071,7 +1230,20 @@ export class AlertZeroService implements AlertZeroServiceApi {
     } catch (e) {
       return this.decisionError(e);
     }
-    return this.confirmDecision(proposalId, spaceId, response);
+    return this.confirmDecision(proposalId, spaceId, response, startedAt);
+  }
+
+  /**
+   * Reads a proposal on the decide path, where time is bounded: the request is
+   * given `timeoutMs`, and isn't waited on any longer even if it ignores that.
+   */
+  private readProposal(
+    proposalId: string,
+    spaceId: string,
+    timeoutMs: number,
+    timeoutMessage: string
+  ): Promise<ProposalWithMetadata> {
+    return withTimeout(this.client.getProposal(proposalId, spaceId, { timeoutMs }), timeoutMs, timeoutMessage);
   }
 
   /** Kibana's refusal (e.g. a 409 for a proposal past its deadline or already being decided), with its message. */
@@ -1091,14 +1263,18 @@ export class AlertZeroService implements AlertZeroServiceApi {
    * `decision`, so it is read back: at once, then every `pollIntervalMs`
    * until the decision shows or `pollTimeoutMs` has passed. Only then is the
    * decision reported as not recorded yet.
+   *
+   * The window also ends {@link DECISION_CALL_BUDGET_MS} after the decide call
+   * started (`startedAt`), and no read is waited on past the end of the window.
    */
   private async confirmDecision(
     proposalId: string,
     spaceId: string,
-    response: ProposalWithMetadata | undefined
+    response: ProposalWithMetadata | undefined,
+    startedAt: number
   ): Promise<AlertZeroDecisionResult> {
     if (response?.decision) return { ok: true, decisionRecorded: true, proposal: response };
-    const deadline = Date.now() + this.pollTimeoutMs;
+    const deadline = Math.min(Date.now() + this.pollTimeoutMs, startedAt + DECISION_CALL_BUDGET_MS);
     // Bounds the loop on its own, whatever the clock does.
     const maxReads = Math.floor(this.pollTimeoutMs / this.pollIntervalMs) + 1;
     let last: ProposalWithMetadata | undefined;
@@ -1108,8 +1284,16 @@ export class AlertZeroService implements AlertZeroServiceApi {
         if (Date.now() + this.pollIntervalMs > deadline) break;
         await this.sleep(this.pollIntervalMs);
       }
+      const left = deadline - Date.now();
+      if (left <= 0) break;
+      const timeoutMs = Math.min(DECISION_READ_TIMEOUT_MS, left);
       try {
-        last = await this.client.getProposal(proposalId, spaceId);
+        last = await this.readProposal(
+          proposalId,
+          spaceId,
+          timeoutMs,
+          `Kibana didn't answer within ${timeoutMs} ms when reading the proposal back.`
+        );
       } catch (e) {
         this.logger.warn(`Alert Zero: couldn't read back proposal ${proposalId}: ${readableError(e)}`);
         continue;

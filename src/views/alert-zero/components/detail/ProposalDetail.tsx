@@ -25,6 +25,7 @@ import {
   type ProposalWithMetadata,
 } from "../../../../shared/alert-zero-types";
 import { ALERT_ZERO_APP_TOOLS } from "../../api";
+import { useClock } from "../../clock";
 import type { ProposalDetailProps } from "../../types";
 import { AgentActivityTab } from "./AgentActivityTab";
 import { AllFieldsTab } from "./AllFieldsTab";
@@ -78,6 +79,7 @@ export function ProposalDetail({
   onSelectProposal,
   renderFooterActions,
 }: ProposalDetailProps) {
+  const { now } = useClock();
   const [rawState, setState] = useState<LoadState>(() => initialState(card.id));
   const [localToken, setLocalToken] = useState(0);
   const [tab, setTab] = useState<TabId>("proposal");
@@ -187,6 +189,7 @@ export function ProposalDetail({
       attachmentAlertIds: investigation?.attachmentAlertIds ?? {},
       attachmentAlertTotals: investigation?.attachmentAlertTotals ?? {},
       alertsTruncated: investigation?.alertsTruncated === true,
+      alertsError: investigation?.alertsError?.trim() || undefined,
       selectProposal,
       jumpToAttachment,
     }),
@@ -205,7 +208,7 @@ export function ProposalDetail({
   const investigationClosed =
     (p?.conversationStatus ?? card.investigationStatus ?? investigation?.conversation.metadata?.status) === "closed";
   const awaiting = isAwaitingDecision({ status, decision });
-  const deadline = expiresAt ? (awaiting ? deadlineLabel(expiresAt) : `Deadline ${formatDateTime(expiresAt)}`) : undefined;
+  const deadline = expiresAt ? (awaiting ? deadlineLabel(expiresAt, now) : `Deadline ${formatDateTime(expiresAt)}`) : undefined;
   const revision = p?.revision ?? card.revision;
   const chainLength = detail?.revisionChain.length ?? 0;
 

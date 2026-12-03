@@ -127,6 +127,7 @@ export function createMockAlertZeroClient(): AlertZeroClient {
     "getRuleByRuleId",
     "searchAlertsByIds",
     "searchAlertsByTags",
+    "canReadAlertsIndex",
     "listInvestigations",
   ]);
   return client;

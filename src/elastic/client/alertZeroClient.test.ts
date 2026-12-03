@@ -219,6 +219,20 @@ describe("AlertZeroClient", () => {
     expect(out).toEqual({ id: "p1" });
   });
 
+  it("getProposal gives the request its own timeout only when asked to", async () => {
+    const { kibanaClient, client } = setup();
+    kibanaClient.get.mockResolvedValue(dataEnvelope({ id: "p1" }));
+
+    await client.getProposal("p1", "sec", { timeoutMs: 4_250 });
+    await client.getProposal("p1", "sec", {});
+
+    expect(kibanaClient.get).toHaveBeenNthCalledWith(1, "/s/sec/internal/proposals/p1", {
+      headers: V1_HEADERS,
+      timeout: 4_250,
+    });
+    expect(kibanaClient.get).toHaveBeenNthCalledWith(2, "/s/sec/internal/proposals/p1", { headers: V1_HEADERS });
+  });
+
   it("listProposalsByConversation filters by conversationId without excludeSuperseded", async () => {
     const { kibanaClient, client } = setup();
     kibanaClient.get.mockResolvedValueOnce(dataEnvelope({ proposals: [], total: 0 }));
@@ -367,6 +381,63 @@ describe("AlertZeroClient", () => {
 
       await expect(client.searchAlertsByTags(["t"], [], 2)).resolves.toEqual({ hits, total: 5 });
       await expect(client.searchAlertsByTags(["t"], [], 2)).resolves.toEqual({ hits, total: 2 });
+    });
+  });
+
+  describe("canReadAlertsIndex", () => {
+    const INDEX = ".alerts-security.alerts-ad-ab";
+
+    it("asks Elasticsearch whether the key has read on the space's alerts index", async () => {
+      const { esClient, kibanaClient, client } = setup();
+      esClient.post.mockResolvedValueOnce(
+        dataEnvelope({
+          username: "elastic",
+          has_all_requested: true,
+          cluster: {},
+          index: { [INDEX]: { read: true } },
+          application: {},
+        })
+      );
+
+      await expect(client.canReadAlertsIndex("ad-ab")).resolves.toBe(true);
+
+      expect(esClient.post).toHaveBeenCalledWith("/_security/user/_has_privileges", {
+        index: [{ names: [INDEX], privileges: ["read"] }],
+      });
+      expect(kibanaClient.post).not.toHaveBeenCalled();
+    });
+
+    it("names the default space's index", async () => {
+      const { esClient, client } = setup();
+      esClient.post.mockResolvedValueOnce(dataEnvelope({ has_all_requested: true }));
+
+      await client.canReadAlertsIndex("default");
+
+      expect(esClient.post.mock.calls[0][1]).toEqual({
+        index: [{ names: [".alerts-security.alerts-default"], privileges: ["read"] }],
+      });
+    });
+
+    it.each([
+      ["has_all_requested is false", { has_all_requested: false, index: { [INDEX]: { read: false } } }, false],
+      ["only the per-index answer is given", { index: { [INDEX]: { read: false } } }, false],
+      ["only the per-index answer is given and it is true", { index: { [INDEX]: { read: true } } }, true],
+      ["the response is empty", {}, undefined],
+      ["there is no body", undefined, undefined],
+      ["the answers aren't booleans", { has_all_requested: "false", index: { [INDEX]: { read: "no" } } }, undefined],
+      ["another index is answered for", { index: { ".alerts-security.alerts-default": { read: true } } }, undefined],
+    ])("is %3$s when %1$s", async (_case, body, expected) => {
+      const { esClient, client } = setup();
+      esClient.post.mockResolvedValueOnce(dataEnvelope(body));
+
+      await expect(client.canReadAlertsIndex("ad-ab")).resolves.toBe(expected);
+    });
+
+    it("rethrows a failed check", async () => {
+      const { esClient, client } = setup();
+      esClient.post.mockRejectedValueOnce(new Error("Elasticsearch [test] 500: {}"));
+
+      await expect(client.canReadAlertsIndex("ad-ab")).rejects.toThrow("500");
     });
   });
 });

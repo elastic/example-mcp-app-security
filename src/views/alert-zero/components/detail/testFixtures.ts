@@ -435,6 +435,15 @@ export function makeInvestigation(): AlertZeroInvestigation {
 
 export const TRIAGE_TAG = "az:triage_investigation:conv-1234";
 
+/** LLM-authored HTML of a `custom_content` visualization. The view must never render it. */
+export const FORENSICS_TEMPLATE =
+  '<style>/* forensic-template-marker */ .card { color: red; }</style><div class="card" onclick="alert(1)">forensic-template-body</div>';
+
+/** A failed action as Kibana reports it: status prefix plus the JSON error body. */
+export const HTTP_ERROR_RAW =
+  'HTTP 400: {"statusCode":400,"error":"Bad Request","message":"The host does not have Elastic Defend integration installed"}';
+export const HTTP_ERROR_READABLE = "The host does not have Elastic Defend integration installed (HTTP 400)";
+
 const AGENT = { type: "agent", id: "elastic-ai-agent" };
 const RILEY = { type: "user", id: "u_riley", username: "riley" };
 
@@ -575,6 +584,31 @@ export function makeCurrentInvestigation(): AlertZeroInvestigation {
         attachment("ai-brief", "security.entity_analytics_ai_brief", { brief: "ai-brief-text" }),
         attachment("discover-1", "discover.session", { title: "discover-session-title" }),
         attachment("subject-1", "investigation_subject", { type: "alert", id: "subject-alert-id" }),
+        // Kibana's shape: the custom-content template sits under `data.visualization`.
+        attachment(
+          "forensics-summary",
+          "visualization",
+          {
+            renderer: "custom_content",
+            query: "Forensics summary",
+            visualization: { template: FORENSICS_TEMPLATE, height: 1124, title: "Forensics summary" },
+          },
+          { description: "Summary card for the endpoint analysis" },
+        ),
+        attachment("flat-visualization", "visualization", {
+          renderer: "custom_content",
+          template: "<style>/* flat-template-marker */</style><p>flat body</p>",
+          height: 640,
+          title: "Flat layout title",
+        }),
+        attachment("lens-chart", "visualization", {
+          query: "Alerts by host",
+          esql: "FROM alerts | STATS count = COUNT(*) BY host.name",
+          chart_type: "bar",
+          time_range: { from: "now-24h", to: "now" },
+          visualization: { layers: [{ id: "lens-layer-marker" }] },
+          future_viz_key: "future-viz-value",
+        }),
         attachment("verdict-failed", "security.attack_discovery.verdict", {
           verdict: "failed",
           summary_markdown: "The analysis could not complete.",

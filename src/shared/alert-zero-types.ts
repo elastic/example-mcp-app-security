@@ -455,6 +455,12 @@ export interface AlertZeroInvestigation {
   readonly attachmentAlertTotals?: Record<string, number>;
   /** True when more alerts matched than were loaded. */
   readonly alertsTruncated?: boolean;
+  /**
+   * Why alerts the investigation references could not be loaded (for example
+   * the API key cannot read the space's alerts index). Absent when every
+   * lookup succeeded. When set, missing alerts mean "not loaded", not "none".
+   */
+  readonly alertsError?: string;
   readonly links: AlertZeroLinks;
 }
 

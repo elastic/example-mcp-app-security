@@ -16,9 +16,14 @@ import {
   attachmentTypeLabel,
   getCurrentVersion,
   isRemoved,
+  type EvidenceGroupId,
 } from "./attachments";
 import { safeJson } from "./helpers";
 import { Badge, Callout, Collapsible, CopyButton, DateValue, IdValue, JsonBlock } from "./primitives";
+
+export const ALERTS_NOT_LOADED_TITLE = "Alert details couldn't be loaded";
+
+const ALERTS_GROUP: EvidenceGroupId = "alerts";
 
 export interface EvidenceFocus {
   readonly id: string;
@@ -149,6 +154,14 @@ export function EvidenceTab({ investigation, loading, error, onRetry, focus }: E
   }
 
   const activeCount = attachments.length - removedCount;
+  const alertsError = investigation.alertsError?.trim();
+  const alertsWarning = alertsError ? (
+    <Callout tone="warning" title={ALERTS_NOT_LOADED_TITLE}>
+      {alertsError}
+    </Callout>
+  ) : null;
+  // Shown once: on top of the Alerts group, or of the tab when alerts are only referenced elsewhere.
+  const alertsGroupShown = groups.some((g) => g.id === ALERTS_GROUP);
   return (
     <div className="azd-tab-body" ref={rootRef}>
       <div className="azd-evidence-bar">
@@ -174,6 +187,7 @@ export function EvidenceTab({ investigation, loading, error, onRetry, focus }: E
           ))}
         </nav>
       )}
+      {!alertsGroupShown && alertsWarning}
       {groups.length === 0 ? (
         <EmptyState>
           {attachments.length === 0 ? "No attachments on this investigation yet." : "All attachments were removed — turn on “Show removed” to see them."}
@@ -185,6 +199,7 @@ export function EvidenceTab({ investigation, loading, error, onRetry, focus }: E
               <h3 className="azd-section-title">{g.label}</h3>
               <span className="azd-count">{g.items.length}</span>
             </header>
+            {g.id === ALERTS_GROUP && alertsWarning}
             <div className="azd-group-items">
               {g.items.map((a) => (
                 <AttachmentCard key={a.id} attachment={a} highlighted={highlight === a.id} />

@@ -7,6 +7,7 @@
 
 import React, { useMemo } from "react";
 import type { AlertZeroProposalCard } from "../../../../shared/alert-zero-types";
+import { useClock } from "../../clock";
 import { ProposalCard } from "./ProposalCard";
 import { groupProposals, impactLabel, impactTone, type GroupBy } from "./list-model";
 
@@ -23,7 +24,7 @@ function countLabel(n: number): string {
 
 export function ProposalList({ cards, groupBy, selectedId, onSelect }: ProposalListProps) {
   const groups = useMemo(() => groupProposals(cards, groupBy), [cards, groupBy]);
-  const now = Date.now();
+  const { now } = useClock();
 
   return (
     <div className="az-groups">

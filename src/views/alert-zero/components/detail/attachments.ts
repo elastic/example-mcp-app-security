@@ -63,6 +63,7 @@ const TYPE_INFO: Record<string, { readonly label: string; readonly group: Eviden
   "security.entity_analytics_ai_brief": { label: "Entity analytics AI brief", group: "other" },
   screen_context: { label: "Screen context", group: "other" },
   graph: { label: "Graph", group: "other" },
+  visualization: { label: "Visualization", group: "other" },
 };
 
 export function attachmentTypeLabel(type: string): string {
@@ -132,12 +133,64 @@ export type TaggedAlertsState =
  * total number of matches. An empty id list alone never means "no alerts":
  * only a total of 0 does.
  */
-export function taggedAlertsState(resolved: readonly string[] | undefined, total: unknown): TaggedAlertsState {
+export function taggedAlertsState(
+  resolved: readonly string[] | undefined,
+  total: unknown,
+  /** Alert lookups failed (`alertsError`), so a total of 0 is not evidence that nothing matches. */
+  lookupsFailed = false,
+): TaggedAlertsState {
   const loaded = resolved?.length ?? 0;
   const known = typeof total === "number" && Number.isFinite(total) && total >= 0 ? total : undefined;
   if (loaded > 0) return known !== undefined && known > loaded ? { kind: "loaded", loaded, total: known } : { kind: "loaded", loaded };
-  if (known === undefined) return { kind: "not_loaded" };
+  if (known === undefined || (known === 0 && lookupsFailed)) return { kind: "not_loaded" };
   return known === 0 ? { kind: "empty" } : { kind: "none_loaded", total: known };
+}
+
+export interface VisualizationInfo {
+  readonly title?: string;
+  /** `lens`, `vega` or `custom_content`; absent on older attachments, which are Lens charts. */
+  readonly renderer?: string;
+  readonly chartType?: string;
+  /** What the visualization was asked to show (Kibana's "display query"). */
+  readonly request?: string;
+  readonly esql?: string;
+  readonly timeRange?: string;
+  /** The chart config or HTML template. Never rendered; shown only as collapsed raw data. */
+  readonly definition?: unknown;
+  /** Top-level `data` keys covered by the fields above. */
+  readonly knownKeys: readonly string[];
+}
+
+const VISUALIZATION_KEYS = ["renderer", "query", "esql", "chart_type", "time_range", "visualization", "template", "height", "title"];
+
+/**
+ * Read a `visualization` attachment. Kibana nests the chart config or the
+ * custom-content template under `data.visualization` (`{ template, title?, height? }`);
+ * a flat `data.template` / `data.title` / `data.height` is read the same way.
+ */
+export function visualizationInfo(data: Record<string, unknown>): VisualizationInfo {
+  const nested = isRecord(data.visualization) ? data.visualization : undefined;
+  const flat = Object.fromEntries(["template", "height", "title"].filter((k) => data[k] !== undefined).map((k) => [k, data[k]]));
+  const range = isRecord(data.time_range) ? data.time_range : undefined;
+  const from = range ? asString(range.from) : undefined;
+  const to = range ? asString(range.to) : undefined;
+  const title = (nested ? asString(nested.title) : undefined) ?? asString(data.title);
+  const request = asString(data.query);
+  return {
+    title,
+    renderer: asString(data.renderer),
+    chartType: asString(data.chart_type),
+    request: request !== title ? request : undefined,
+    esql: asString(data.esql),
+    timeRange: from && to ? `${from} to ${to}` : undefined,
+    definition: nested ?? (Object.keys(flat).length > 0 ? flat : data.visualization),
+    // A key in an unexpected shape stays out of this list, so it still shows under "Other fields".
+    knownKeys: VISUALIZATION_KEYS.filter((k) => {
+      if (k === "time_range") return range !== undefined && from !== undefined && to !== undefined;
+      if (k === "visualization" || k === "template" || k === "height" || k === "title") return true;
+      return data[k] === undefined || asString(data[k]) !== undefined;
+    }),
+  };
 }
 
 /** Labels Kibana shows for an Attack Discovery analysis verdict. */

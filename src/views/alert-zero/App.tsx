@@ -32,6 +32,7 @@ import { useMcpApp, useMcpAppBootstrap, useMcpAppEvents } from "../../shared/hoo
 import { McpAppProvider } from "../../shared/hooks/McpAppProvider";
 import { useAnalytics } from "../../shared/hooks/useAnalytics";
 import { ALERT_ZERO_APP_TOOLS, useAlertZeroApi } from "./api";
+import { ClockProvider, useClock } from "./clock";
 import { ProposalDetail } from "./components/detail/ProposalDetail";
 import { DecisionBar } from "./components/decide/DecisionBar";
 import { AlertZeroKpis } from "./components/list/AlertZeroKpis";
@@ -78,12 +79,22 @@ export function App() {
 
 const BOOTSTRAP_GRACE_MS = 4000;
 
-export function AppContent({ bootstrapGraceMs = BOOTSTRAP_GRACE_MS }: { readonly bootstrapGraceMs?: number } = {}) {
+export function AppContent(props: { readonly bootstrapGraceMs?: number } = {}) {
+  // One clock above the queue and the detail pane, so their deadlines are worded from the same "now".
+  return (
+    <ClockProvider>
+      <AlertZeroView {...props} />
+    </ClockProvider>
+  );
+}
+
+function AlertZeroView({ bootstrapGraceMs = BOOTSTRAP_GRACE_MS }: { readonly bootstrapGraceMs?: number }) {
   const { connected, getApp } = useMcpApp();
   const bootstrap = useMcpAppBootstrap("alert-zero");
   const api = useAlertZeroApi(getApp);
   const toast = useToast();
   const fullscreen = useFullscreen(getApp);
+  const { sync: syncClock } = useClock();
 
   const [result, setResult] = useState<AlertZeroListResult | null>(null);
   const [loading, setLoading] = useState(true);
@@ -101,6 +112,8 @@ export function AppContent({ bootstrapGraceMs = BOOTSTRAP_GRACE_MS }: { readonly
 
   const applyResult = useCallback((next: AlertZeroListResult) => {
     resultRef.current = next;
+    // Fresh data is worded against a fresh "now" rather than one up to a tick old.
+    syncClock();
     setResult(next);
     setScope(next.scope);
     setCategory(next.category);
@@ -112,7 +125,7 @@ export function AppContent({ bootstrapGraceMs = BOOTSTRAP_GRACE_MS }: { readonly
       const match = (next.proposals ?? EMPTY_CARDS).find((p) => p.id === prev.card.id);
       return match ? { card: match, fromList: true } : { ...prev, fromList: false };
     });
-  }, []);
+  }, [syncClock]);
 
   const loadList = useCallback(
     async (params: ListParams): Promise<void> => {

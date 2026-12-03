@@ -321,6 +321,15 @@ describe("labels", () => {
       message: 'Action failed — "Isolate host-7": Agent offline. Alert Zero re-offered it as a new proposal.',
       tone: "danger",
     });
+    expect(
+      settledToast(
+        proposal({
+          decision: "approved",
+          status: "failed",
+          executionError: 'HTTP 400: {"statusCode":400,"error":"Bad Request","message":"The host has no Elastic Defend"}',
+        }),
+      ).message,
+    ).toBe('Action failed — "Isolate host-7": The host has no Elastic Defend (HTTP 400).');
     expect(settledToast(proposal({ decision: "approved", status: "no_action" })).tone).toBe("info");
     expect(settledToast(proposal({ status: "expired" })).message).toMatch(/expired/);
   });

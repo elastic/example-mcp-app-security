@@ -25,6 +25,11 @@ const ALERTS_INDEX_PATTERN = ".alerts-security.alerts-*";
 const ALERT_WORKFLOW_TAGS_FIELD = "kibana.alert.workflow_tags";
 const ALERT_SEARCH_PARAMS = { ignore_unavailable: "true", allow_no_indices: "true" } as const;
 
+/** The alerts index (an alias over its backing indices) of one Kibana space. */
+export function alertsIndexForSpace(spaceId: string): string {
+  return `.alerts-security.alerts-${spaceId}`;
+}
+
 /** Per-space Advanced Setting that gates the Alert Zero app and its internal API (off by default). */
 export const ALERT_ZERO_ENABLED_SETTING = "securitySolution:enableAlertZero";
 
@@ -76,6 +81,17 @@ export interface InvestigationSummary {
 
 export interface ListInvestigationsResponse {
   readonly results: InvestigationSummary[];
+}
+
+/** `POST /_security/user/_has_privileges`, narrowed to what an index check answers. */
+interface HasPrivilegesResponse {
+  readonly has_all_requested?: unknown;
+  readonly index?: Readonly<Record<string, Readonly<Record<string, unknown>> | undefined>>;
+}
+
+export interface RequestOptions {
+  /** Give up on the request after this long instead of the client's default timeout. */
+  readonly timeoutMs?: number;
 }
 
 interface SearchAlertsWithTotalResponse extends SearchAlertsResponse {
@@ -206,10 +222,14 @@ export class AlertZeroClient {
   }
 
   /** GET `/internal/proposals/{id}`. */
-  async getProposal(proposalId: string, spaceId?: string): Promise<ProposalWithMetadata> {
+  async getProposal(
+    proposalId: string,
+    spaceId?: string,
+    { timeoutMs }: RequestOptions = {}
+  ): Promise<ProposalWithMetadata> {
     const { data } = await this.options.kibanaClient.get<ProposalWithMetadata>(
       `${spacePrefix(spaceId)}/internal/proposals/${pathSegment(proposalId)}`,
-      { headers: INTERNAL_V1_HEADERS }
+      { headers: INTERNAL_V1_HEADERS, ...(timeoutMs !== undefined ? { timeout: timeoutMs } : {}) }
     );
     return data;
   }
@@ -407,5 +427,23 @@ export class AlertZeroClient {
     const hits = data.hits.hits;
     const { total } = data.hits;
     return { hits, total: typeof total === "number" ? total : (total?.value ?? hits.length) };
+  }
+
+  /**
+   * POST `/_security/user/_has_privileges` — whether the API key may `read` the
+   * space's alerts index. The wildcard alert searches can't tell: for an index
+   * the key may not read they answer 200 with no hits, as if there were none.
+   * `undefined` when the response doesn't say; failures throw.
+   * Response: `{ has_all_requested, index: { "<name>": { read } } }`
+   * (https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-has-privileges)
+   */
+  async canReadAlertsIndex(spaceId: string): Promise<boolean | undefined> {
+    const name = alertsIndexForSpace(spaceId);
+    const { data } = await this.options.esClient.post<HasPrivilegesResponse>("/_security/user/_has_privileges", {
+      index: [{ names: [name], privileges: ["read"] }],
+    });
+    if (typeof data?.has_all_requested === "boolean") return data.has_all_requested;
+    const read = data?.index?.[name]?.read;
+    return typeof read === "boolean" ? read : undefined;
   }
 }

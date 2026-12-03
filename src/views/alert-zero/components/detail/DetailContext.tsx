@@ -26,6 +26,8 @@ export interface DetailContextValue {
   readonly attachmentAlertTotals: Readonly<Record<string, number>>;
   /** True when more alerts matched than the server loaded. */
   readonly alertsTruncated: boolean;
+  /** Why referenced alerts could not be loaded. When set, a missing alert means "not loaded", not "none". */
+  readonly alertsError?: string;
   /** Undefined when the host gave no `onSelectProposal`. */
   readonly selectProposal?: (id: string) => void;
   /** Switch to the Evidence tab and highlight an attachment. */

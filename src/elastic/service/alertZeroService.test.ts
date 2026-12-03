@@ -68,13 +68,19 @@ function conversation(overrides: Partial<Conversation> = {}): Conversation {
   };
 }
 
+function mockClient(): MockedObject<AlertZeroClient> {
+  return vi.mocked(createMockAlertZeroClient());
+}
+
 function setup() {
-  const alertZeroClient = createMockAlertZeroClient();
-  const client = vi.mocked(alertZeroClient);
+  const client = mockClient();
+  const alertZeroClient: AlertZeroClient = client;
   // A Security space with the setting off, and no investigation impact.
   client.getSpace.mockResolvedValue({ id: "default", name: "Default", solution: "security" });
   client.getAlertZeroSetting.mockResolvedValue(false);
   client.listInvestigations.mockResolvedValue({ results: [] });
+  // A key that may read the space's alerts.
+  client.canReadAlertsIndex.mockResolvedValue(true);
 
   const logger = { warn: vi.fn() };
   const sleep = vi.fn().mockResolvedValue(undefined);
@@ -92,9 +98,9 @@ function setup() {
 
 /** The service as the server builds it: production read-back timing and the real `sleep`. */
 function setupWithProductionTiming() {
-  const alertZeroClient = createMockAlertZeroClient();
-  const service = new AlertZeroService({ alertZeroClient, kibanaUrl: KIBANA_URL, logger: { warn: vi.fn() } });
-  return { client: vi.mocked(alertZeroClient), service };
+  const client = mockClient();
+  const service = new AlertZeroService({ alertZeroClient: client, kibanaUrl: KIBANA_URL, logger: { warn: vi.fn() } });
+  return { client, service };
 }
 
 /** A 404 as Kibana's base-path check sends it: a bare "Not Found" body. */
@@ -644,9 +650,10 @@ describe("AlertZeroService", () => {
 
     describe("a key without Agent Builder (Read)", () => {
       const NO_AGENT_BUILDER = { ...CAPS, agentBuilder: { show: false } };
-      const REASON =
-        "The API key can list Alert Zero proposals but can't read the investigations behind them: " +
-        "its role lacks Agent Builder (Read).";
+      const REASON = (spaceId: string): string =>
+        "The API key may not be able to read the investigations behind Alert Zero proposals: " +
+        `Agent Builder isn't visible to it in space "${spaceId}" ` +
+        "(its role lacks Agent Builder (Read), or the space hides the feature).";
 
       it("is missing_privileges with canRead false, while the queue stays available", async () => {
         const { client, service } = setup();
@@ -659,7 +666,7 @@ describe("AlertZeroService", () => {
           state: "missing_privileges",
           available: true,
           spaceId: "default",
-          reason: REASON,
+          reason: REASON("default"),
           remediation: PRIVILEGES_REMEDIATION,
           canRead: false,
           canDecide: true,
@@ -678,7 +685,7 @@ describe("AlertZeroService", () => {
         expect(out.proposals.map((p) => p.id)).toEqual(["a"]);
         expect(out.totalAwaitingDecision).toBe(1);
         expect(out.status).toMatchObject({ state: "missing_privileges", available: true, canRead: false });
-        expect(out.notice).toBe(REASON);
+        expect(out.notice).toBe(REASON("default"));
       });
 
       it("reports unreadable proposals first when both are missing", async () => {
@@ -1449,6 +1456,7 @@ describe("AlertZeroService", () => {
       expect(client.searchAlertsByTags).not.toHaveBeenCalled();
       expect(out).not.toHaveProperty("attachmentAlertIds");
       expect(out).not.toHaveProperty("alertsTruncated");
+      expect(out).not.toHaveProperty("alertsError");
       expect(out.links).toEqual({
         alertZero: `${KIBANA_URL}/s/sec/app/alertzero?selectedConversationId=c1`,
         agentBuilder: `${KIBANA_URL}/s/sec/app/agent_builder/agents/elastic-ai-agent/conversations/c1`,
@@ -1466,6 +1474,7 @@ describe("AlertZeroService", () => {
 
       expect(out.conversation.attachments).toEqual([alerts]);
       expect(out.alerts).toEqual({});
+      expect(out.alertsError).toBe("The alerts behind this investigation could not be loaded: es down.");
       expect(out.assignees).toEqual([]);
       expect(client.bulkGetUserProfiles).not.toHaveBeenCalled();
       expect(logger.warn).toHaveBeenCalledTimes(2);
@@ -1568,6 +1577,7 @@ describe("AlertZeroService", () => {
         expect(client.searchAlertsByTags.mock.calls.map(([tags]) => tags)).toEqual([[TAG], ["old-tag"]]);
         expect(out.attachmentAlertIds).toEqual({ both: ["listed", "extra"], inactive: ["old"] });
         expect(out.attachmentAlertTotals).toEqual({ both: 2, inactive: 1 });
+        expect(out).not.toHaveProperty("alertsError");
         expect(Object.keys(out.alerts).sort()).toEqual(["extra", "listed", "old", "plain"]);
         expect(out.alerts.listed.ruleName).toBe("By id");
         expect(out).not.toHaveProperty("alertsTruncated");
@@ -1721,6 +1731,7 @@ describe("AlertZeroService", () => {
         expect(out).not.toHaveProperty("attachmentAlertIds");
         expect(out).not.toHaveProperty("attachmentAlertTotals");
         expect(out).not.toHaveProperty("alertsTruncated");
+        expect(out.alertsError).toBe("The alerts behind this investigation could not be loaded: es down.");
         expect(logger.warn).toHaveBeenCalledTimes(1);
         expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("es down"));
       });
@@ -1737,8 +1748,12 @@ describe("AlertZeroService", () => {
 
         const out = await service.getInvestigation({ conversationId: "c1" });
 
+        // The failed attachment has no entry, so it reads as "not loaded" rather than "no alerts".
         expect(out.attachmentAlertIds).toEqual({ fine: ["f1"] });
         expect(out.attachmentAlertTotals).toEqual({ fine: 1 });
+        expect(out.attachmentAlertIds).not.toHaveProperty("broken");
+        expect(out.attachmentAlertTotals).not.toHaveProperty("broken");
+        expect(out.alertsError).toBe("The alerts behind this investigation could not be loaded: shard failure.");
         expect(Object.keys(out.alerts)).toEqual(["f1"]);
         expect(logger.warn).toHaveBeenCalledTimes(1);
         expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("shard failure"));
@@ -1755,7 +1770,352 @@ describe("AlertZeroService", () => {
 
         expect(Object.keys(out.alerts)).toEqual(["t1"]);
         expect(out.attachmentAlertIds).toEqual({ both: ["t1"] });
+        expect(out.alertsError).toBe("The alerts behind this investigation could not be loaded: ids down.");
         expect(logger.warn).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    describe("alerts that could not be loaded", () => {
+      /** Elasticsearch failures as the transport reports them (`create-es-client.ts`). */
+      function esError(status: number | "network", body: unknown): Error {
+        return new Error(`Elasticsearch [local] ${status}: ${typeof body === "string" ? body : JSON.stringify(body)}`);
+      }
+      // What Elasticsearch answered live to a key with no index privileges.
+      const UNAUTHORIZED_REASON =
+        "action [indices:data/read/search] is unauthorized for API key id [AeFePKIBPoxoMFoiX4BQ] of user [elastic], " +
+        "this action is granted by the index privileges [read,all]";
+      const FORBIDDEN = esError(403, {
+        error: {
+          root_cause: [{ type: "security_exception", reason: UNAUTHORIZED_REASON }],
+          type: "security_exception",
+          reason: UNAUTHORIZED_REASON,
+        },
+        status: 403,
+      });
+      const NO_READ_PRIVILEGE = (spaceId: string): string =>
+        `The API key can't read the alerts index for space "${spaceId}" (.alerts-security.alerts-${spaceId}), ` +
+        "so the alerts behind this investigation were not loaded. Grant it the read index privilege on that index.";
+
+      function setupInvestigation(attachments: ConversationAttachment[]) {
+        const ctx = setup();
+        ctx.client.getConversation.mockResolvedValue(conversation({ metadata: {} }));
+        ctx.client.getConversationAttachments.mockResolvedValue({ results: attachments });
+        ctx.client.searchAlertsByIds.mockResolvedValue([]);
+        ctx.client.searchAlertsByTags.mockResolvedValue({ hits: [], total: 0 });
+        return ctx;
+      }
+
+      it("returns the investigation with no alerts and names the index and privilege when the key can't read alerts", async () => {
+        const listed = attachment("security.alerts", { alertIds: ["a1", "a2", "a3", "a4"] });
+        const { client, service } = setupInvestigation([listed]);
+        client.searchAlertsByIds.mockRejectedValue(FORBIDDEN);
+
+        const out = await service.getInvestigation({ conversationId: "c1", spaceId: "soc" });
+
+        expect(out.conversation.id).toBe("c1");
+        expect(out.conversation.attachments).toEqual([listed]);
+        expect(out.alerts).toEqual({});
+        expect(out.alertsError).toBe(NO_READ_PRIVILEGE("soc"));
+        expect(out).not.toHaveProperty("alertsTruncated");
+      });
+
+      it("names the default space's index when no space is given", async () => {
+        const { client, service } = setupInvestigation([attachment("security.alerts", { alertIds: ["a1"] })]);
+        client.searchAlertsByIds.mockRejectedValue(FORBIDDEN);
+
+        const out = await service.getInvestigation({ conversationId: "c1" });
+
+        expect(out.alertsError).toBe(NO_READ_PRIVILEGE("default"));
+      });
+
+      it.each([
+        ["a 403 without an Elasticsearch error body", esError(403, "Forbidden")],
+        ["a security_exception reported with another status", esError(500, { error: { type: "security_exception", reason: "x" } })],
+        ["a 403 from Kibana", httpError(403, "Forbidden")],
+      ])("treats %s as a missing privilege", async (_case, error) => {
+        const { client, service } = setupInvestigation([attachment("security.alerts", { alertIds: ["a1"] })]);
+        client.searchAlertsByIds.mockRejectedValue(error);
+
+        const out = await service.getInvestigation({ conversationId: "c1", spaceId: "soc" });
+
+        expect(out.alertsError).toBe(NO_READ_PRIVILEGE("soc"));
+      });
+
+      it.each([
+        [
+          "Elasticsearch's reason for an error response",
+          esError(503, { error: { type: "search_phase_execution_exception", reason: "all shards failed" }, status: 503 }),
+          "The alerts behind this investigation could not be loaded: Elasticsearch answered 503 (all shards failed).",
+        ],
+        [
+          "a rejected API key, which is not a missing index privilege",
+          esError(401, { error: { type: "security_exception", reason: "unable to authenticate with provided credentials" } }),
+          "The alerts behind this investigation could not be loaded: Elasticsearch answered 401 (unable to authenticate with provided credentials).",
+        ],
+        [
+          "a plain-text error response",
+          esError(502, "Bad Gateway"),
+          "The alerts behind this investigation could not be loaded: Elasticsearch answered 502 (Bad Gateway).",
+        ],
+        [
+          "a network failure",
+          esError("network", "connect ECONNREFUSED 127.0.0.1:9200"),
+          "The alerts behind this investigation could not be loaded: Elasticsearch couldn't be reached (connect ECONNREFUSED 127.0.0.1:9200).",
+        ],
+        [
+          "a refused connection, which reports no cause, without empty parentheses",
+          esError("network", '""'),
+          "The alerts behind this investigation could not be loaded: Elasticsearch couldn't be reached.",
+        ],
+        [
+          "a network failure whose cause is blank",
+          esError("network", '"  "'),
+          "The alerts behind this investigation could not be loaded: Elasticsearch couldn't be reached.",
+        ],
+        [
+          "an error response with nothing in it",
+          esError(500, {}),
+          "The alerts behind this investigation could not be loaded: Elasticsearch answered 500.",
+        ],
+        [
+          "an error with no message at all",
+          new Error(""),
+          "The alerts behind this investigation could not be loaded: unknown error.",
+        ],
+        [
+          "any other error's message, without doubling its full stop",
+          new TypeError("Cannot read properties of undefined."),
+          "The alerts behind this investigation could not be loaded: Cannot read properties of undefined.",
+        ],
+      ])("gives a generic message with %s", async (_case, error, expected) => {
+        const { client, service } = setupInvestigation([attachment("security.alerts", { alertIds: ["a1"] })]);
+        client.searchAlertsByIds.mockRejectedValue(error);
+
+        const out = await service.getInvestigation({ conversationId: "c1", spaceId: "soc" });
+
+        expect(out.alerts).toEqual({});
+        expect(out.alertsError).toBe(expected);
+      });
+
+      it("keeps a very long error readable", async () => {
+        const { client, service } = setupInvestigation([attachment("security.alerts", { alertIds: ["a1"] })]);
+        client.searchAlertsByIds.mockRejectedValue(new Error("x".repeat(5_000)));
+
+        const out = await service.getInvestigation({ conversationId: "c1" });
+
+        expect(out.alertsError?.length).toBeLessThan(400);
+        expect(out.alertsError).toMatch(/^The alerts behind this investigation could not be loaded: x+…\.$/);
+      });
+
+      it("gives a tag-referenced attachment no entry at all when its search is refused", async () => {
+        const { client, service } = setupInvestigation([
+          attachment("security.alerts", { tags: ["az:triage_investigation:c1"] }, { id: "tagged" }),
+        ]);
+        client.searchAlertsByTags.mockRejectedValue(FORBIDDEN);
+
+        const out = await service.getInvestigation({ conversationId: "c1", spaceId: "soc" });
+
+        expect(out.alerts).toEqual({});
+        // No empty id list and no total of 0: either would say "this attachment has no alerts".
+        expect(out).not.toHaveProperty("attachmentAlertIds");
+        expect(out).not.toHaveProperty("attachmentAlertTotals");
+        expect(out.alertsError).toBe(NO_READ_PRIVILEGE("soc"));
+      });
+
+      it("reports the missing privilege, once, when lookups failed for different reasons", async () => {
+        const { client, logger, service } = setupInvestigation([
+          attachment("security.alerts", { alertIds: ["a1"], tags: ["first"] }, { id: "first" }),
+          attachment("security.alerts", { tags: ["second"] }, { id: "second" }),
+        ]);
+        client.searchAlertsByIds.mockRejectedValue(new Error("es down"));
+        client.searchAlertsByTags.mockImplementation(async (tags) => {
+          if (tags[0] === "first") throw esError(503, { error: { reason: "all shards failed" } });
+          throw FORBIDDEN;
+        });
+
+        const out = await service.getInvestigation({ conversationId: "c1", spaceId: "soc" });
+
+        expect(out.alertsError).toBe(NO_READ_PRIVILEGE("soc"));
+        expect(logger.warn).toHaveBeenCalledTimes(3);
+      });
+
+      it("sets no alertsError when every lookup succeeded, even with no alert found", async () => {
+        const { service } = setupInvestigation([
+          attachment("security.alerts", { alertIds: ["gone"], tags: ["az:triage_investigation:c1"] }, { id: "both" }),
+        ]);
+
+        const out = await service.getInvestigation({ conversationId: "c1" });
+
+        expect(out.alerts).toEqual({});
+        expect(out.attachmentAlertIds).toEqual({ both: [] });
+        expect(out.attachmentAlertTotals).toEqual({ both: 0 });
+        expect(out).not.toHaveProperty("alertsError");
+      });
+
+      it("sets no alertsError when the investigation references no alerts", async () => {
+        const { client, service } = setupInvestigation([attachment("platform.proposal", { proposalId: "p" })]);
+        client.searchAlertsByIds.mockRejectedValue(FORBIDDEN);
+
+        const out = await service.getInvestigation({ conversationId: "c1" });
+
+        expect(client.searchAlertsByIds).not.toHaveBeenCalled();
+        expect(out).not.toHaveProperty("alertsError");
+      });
+
+      it("doesn't check privileges when a lookup already failed with a 403", async () => {
+        const { client, service } = setupInvestigation([
+          attachment("security.alerts", { alertIds: ["a1"], tags: ["az:triage_investigation:c1"] }, { id: "both" }),
+        ]);
+        client.searchAlertsByIds.mockRejectedValue(FORBIDDEN);
+        client.canReadAlertsIndex.mockResolvedValue(false);
+
+        const out = await service.getInvestigation({ conversationId: "c1", spaceId: "soc" });
+
+        expect(out.alertsError).toBe(NO_READ_PRIVILEGE("soc"));
+        expect(client.canReadAlertsIndex).not.toHaveBeenCalled();
+        // The refusal already says the key can't read alerts, so "0 alerts carry this tag" isn't claimed.
+        expect(out).not.toHaveProperty("attachmentAlertIds");
+        expect(out).not.toHaveProperty("attachmentAlertTotals");
+      });
+
+      it("doesn't check privileges, and keeps a tag's zero, when a lookup failed for another reason", async () => {
+        const { client, service } = setupInvestigation([
+          attachment("security.alerts", { alertIds: ["a1"], tags: ["az:triage_investigation:c1"] }, { id: "both" }),
+        ]);
+        client.searchAlertsByIds.mockRejectedValue(new Error("es down"));
+        client.canReadAlertsIndex.mockResolvedValue(false);
+
+        const out = await service.getInvestigation({ conversationId: "c1", spaceId: "soc" });
+
+        expect(out.alertsError).toBe("The alerts behind this investigation could not be loaded: es down.");
+        expect(client.canReadAlertsIndex).not.toHaveBeenCalled();
+        expect(out.attachmentAlertTotals).toEqual({ both: 0 });
+      });
+
+      describe("when Elasticsearch answers 'no hits' for an index the key can't read", () => {
+        const TAG = "az:triage_investigation:c1";
+        const hit = (id: string) => ({ _id: id, _index: "alerts-idx", _source: {} });
+
+        it("says the alerts were not loaded when listed alerts aren't found and the key lacks read", async () => {
+          const listed = attachment("security.alerts", { alertIds: ["a1", "a2"] });
+          const { client, service } = setupInvestigation([listed]);
+          client.canReadAlertsIndex.mockResolvedValue(false);
+
+          const out = await service.getInvestigation({ conversationId: "c1", spaceId: "ad-ab" });
+
+          expect(out.conversation.attachments).toEqual([listed]);
+          expect(out.alerts).toEqual({});
+          expect(out.alertsError).toBe(NO_READ_PRIVILEGE("ad-ab"));
+          expect(client.canReadAlertsIndex).toHaveBeenCalledTimes(1);
+          expect(client.canReadAlertsIndex).toHaveBeenCalledWith("ad-ab");
+        });
+
+        it("drops a tag attachment's empty list and zero total when the key lacks read", async () => {
+          const { client, service } = setupInvestigation([attachment("security.alerts", { tags: [TAG] }, { id: "tagged" })]);
+          client.canReadAlertsIndex.mockResolvedValue(false);
+
+          const out = await service.getInvestigation({ conversationId: "c1", spaceId: "ad-ab" });
+
+          expect(out.alerts).toEqual({});
+          // Neither "no alerts" nor "0 alerts": the attachment reads as not loaded.
+          expect(out).not.toHaveProperty("attachmentAlertIds");
+          expect(out).not.toHaveProperty("attachmentAlertTotals");
+          expect(out.alertsError).toBe(NO_READ_PRIVILEGE("ad-ab"));
+        });
+
+        it("keeps what did load, and checks once, when several lookups came back short", async () => {
+          const { client, service } = setupInvestigation([
+            attachment("security.alerts", { alertIds: ["found", "missing"], tags: ["empty"] }, { id: "empty" }),
+            attachment("security.alerts", { tags: ["other-empty"] }, { id: "other-empty" }),
+            attachment("security.alerts", { tags: ["matched"] }, { id: "matched" }),
+          ]);
+          client.searchAlertsByIds.mockResolvedValue([hit("found")]);
+          client.searchAlertsByTags.mockImplementation(async (tags) =>
+            tags[0] === "matched" ? { hits: [hit("m1")], total: 3 } : { hits: [], total: 0 }
+          );
+          client.canReadAlertsIndex.mockResolvedValue(false);
+
+          const out = await service.getInvestigation({ conversationId: "c1", spaceId: "ad-ab" });
+
+          expect(Object.keys(out.alerts).sort()).toEqual(["found", "m1"]);
+          expect(out.attachmentAlertIds).toEqual({ matched: ["m1"] });
+          expect(out.attachmentAlertTotals).toEqual({ matched: 3 });
+          expect(out.alertsError).toBe(NO_READ_PRIVILEGE("ad-ab"));
+          expect(client.canReadAlertsIndex).toHaveBeenCalledTimes(1);
+        });
+
+        it("leaves a genuine zero alone when the key has read", async () => {
+          const { client, service } = setupInvestigation([
+            attachment("security.alerts", { alertIds: ["deleted"], tags: [TAG] }, { id: "both" }),
+          ]);
+          client.canReadAlertsIndex.mockResolvedValue(true);
+
+          const out = await service.getInvestigation({ conversationId: "c1", spaceId: "ad-ab" });
+
+          expect(client.canReadAlertsIndex).toHaveBeenCalledTimes(1);
+          expect(out.alerts).toEqual({});
+          expect(out.attachmentAlertIds).toEqual({ both: [] });
+          expect(out.attachmentAlertTotals).toEqual({ both: 0 });
+          expect(out).not.toHaveProperty("alertsError");
+        });
+
+        it.each([
+          ["fails", () => Promise.reject(esError(403, { error: { type: "security_exception", reason: "no" } }))],
+          ["can't reach Elasticsearch", () => Promise.reject(esError("network", '""'))],
+          ["gives no usable answer", () => Promise.resolve(undefined)],
+        ])("asserts nothing and changes nothing when the privilege check %s", async (_case, answer) => {
+          const { client, logger, service } = setupInvestigation([
+            attachment("security.alerts", { alertIds: ["a1"], tags: [TAG] }, { id: "both" }),
+          ]);
+          client.canReadAlertsIndex.mockImplementation(answer);
+
+          const out = await service.getInvestigation({ conversationId: "c1", spaceId: "ad-ab" });
+
+          expect(out.alerts).toEqual({});
+          expect(out.attachmentAlertIds).toEqual({ both: [] });
+          expect(out.attachmentAlertTotals).toEqual({ both: 0 });
+          expect(out).not.toHaveProperty("alertsError");
+          expect(logger.warn).toHaveBeenCalledTimes(1);
+          expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining(".alerts-security.alerts-ad-ab"));
+        });
+
+        it("doesn't check privileges when every listed alert was found and every tag matched", async () => {
+          const { client, service } = setupInvestigation([
+            attachment("security.alerts", { alertIds: ["a1"], tags: [TAG] }, { id: "both" }),
+          ]);
+          client.searchAlertsByIds.mockResolvedValue([hit("a1")]);
+          client.searchAlertsByTags.mockResolvedValue({ hits: [hit("t1")], total: 1 });
+          client.canReadAlertsIndex.mockResolvedValue(false);
+
+          const out = await service.getInvestigation({ conversationId: "c1" });
+
+          expect(client.canReadAlertsIndex).not.toHaveBeenCalled();
+          expect(Object.keys(out.alerts).sort()).toEqual(["a1", "t1"]);
+          expect(out).not.toHaveProperty("alertsError");
+        });
+
+        it("doesn't check privileges when the alert budget, not the index, left a tag attachment's list empty", async () => {
+          const listed = Array.from({ length: 200 }, (_, i) => `id-${i}`);
+          const { client, service } = setupInvestigation([
+            attachment("security.alerts", { alertIds: listed, tags: [TAG] }, { id: "both" }),
+          ]);
+          client.searchAlertsByIds.mockResolvedValue(listed.map(hit));
+          client.searchAlertsByTags.mockResolvedValue({ hits: [], total: 37 });
+
+          const out = await service.getInvestigation({ conversationId: "c1" });
+
+          expect(client.canReadAlertsIndex).not.toHaveBeenCalled();
+          expect(out.attachmentAlertIds).toEqual({ both: [] });
+          expect(out.attachmentAlertTotals).toEqual({ both: 37 });
+        });
+
+        it("doesn't check privileges for an investigation that references no alerts", async () => {
+          const { client, service } = setupInvestigation([attachment("platform.proposal", { proposalId: "p" })]);
+
+          await service.getInvestigation({ conversationId: "c1" });
+
+          expect(client.canReadAlertsIndex).not.toHaveBeenCalled();
+        });
       });
     });
 
@@ -1959,8 +2319,95 @@ describe("AlertZeroService", () => {
         const { out, ms } = await timed(() => service.approveProposal({ proposalId: "p1", actionInput: {} }));
 
         expect(out).toMatchObject({ ok: true, decisionRecorded: false });
-        // At most one read still in flight when the window closes.
-        expect(ms).toBeLessThanOrEqual(25_000);
+        expect(ms).toBeLessThanOrEqual(20_000);
+      });
+
+      describe("a Kibana that stops answering", () => {
+        const never = <T,>(): Promise<T> => new Promise<T>(() => {});
+        const after = <T,>(ms: number, value: T): Promise<T> =>
+          new Promise((resolve) => setTimeout(() => resolve(value), ms));
+
+        /** Each read-back's start and the timeout it was given, relative to `origin`. */
+        function recordReads(client: MockedClient, origin: number): { at: number; timeoutMs: number | undefined }[] {
+          const reads: { at: number; timeoutMs: number | undefined }[] = [];
+          client.getProposal.mockImplementation((_id, _space, options) => {
+            reads.push({ at: Date.now() - origin, timeoutMs: options?.timeoutMs });
+            return never();
+          });
+          return reads;
+        }
+
+        it("gives up on the read-back when the window closes, though no read ever returns", async () => {
+          const { client, service } = setupWithProductionTiming();
+          client.approveProposal.mockResolvedValue(pending);
+          const reads = recordReads(client, Date.now());
+
+          const { out, ms } = await timed(() => service.approveProposal({ proposalId: "p1", actionInput: {} }));
+
+          expect(out).toEqual({ ok: true, decisionRecorded: false });
+          expect(ms).toBeLessThanOrEqual(20_000);
+          expect(reads.length).toBeGreaterThan(1);
+          for (const { at, timeoutMs } of reads) {
+            expect(timeoutMs).toBeGreaterThan(0);
+            expect(timeoutMs).toBeLessThanOrEqual(5_000);
+            // No request is given longer than what is left of the window.
+            expect(at + (timeoutMs ?? Infinity)).toBeLessThanOrEqual(20_000);
+          }
+        });
+
+        it("still sees a decision after reads that hung", async () => {
+          const { client, service } = setupWithProductionTiming();
+          client.dismissProposal.mockResolvedValue(pending);
+          const dismissed = item({ decision: "dismissed", status: "no_action", dismissReason: "duplicate" });
+          client.getProposal.mockImplementationOnce(() => never()).mockResolvedValue(dismissed);
+
+          const { out, ms } = await timed(() => service.dismissProposal({ proposalId: "p1", dismissReason: "duplicate" }));
+
+          expect(out).toEqual({ ok: true, decisionRecorded: true, proposal: dismissed });
+          expect(ms).toBeLessThanOrEqual(6_000);
+        });
+
+        it("doesn't send the approval, and says so, when the stored input can't be read within 10 s", async () => {
+          const { client, service } = setupWithProductionTiming();
+          client.getProposal.mockImplementation(() => never());
+
+          const { out, ms } = await timed(() => service.approveProposal({ proposalId: "p1" }));
+
+          expect(out).toEqual({
+            ok: false,
+            decisionRecorded: false,
+            error: "Kibana didn't answer within 10 s when reading the proposal, so the approval was not sent.",
+          });
+          expect(ms).toBe(10_000);
+          expect(client.getProposal).toHaveBeenCalledWith("p1", "default", { timeoutMs: 10_000 });
+          expect(client.approveProposal).not.toHaveBeenCalled();
+        });
+
+        it("keeps an approval under 60 s at its slowest: a slow pre-read, a slow decide request, then silence", async () => {
+          const { client, service } = setupWithProductionTiming();
+          const start = Date.now();
+          client.getProposal.mockImplementationOnce(() => after(9_900, pending));
+          client.approveProposal.mockImplementation(() => after(29_900, pending));
+          const reads = recordReads(client, start);
+
+          const { out, ms } = await timed(() => service.approveProposal({ proposalId: "p1" }));
+
+          expect(out).toEqual({ ok: true, decisionRecorded: false });
+          expect(ms).toBeLessThanOrEqual(50_000);
+          expect(reads.length).toBeGreaterThan(0);
+          for (const { at, timeoutMs } of reads) expect(at + (timeoutMs ?? Infinity)).toBeLessThanOrEqual(50_000);
+        });
+
+        it("keeps a decline under 60 s at its slowest: a slow decide request, then silence", async () => {
+          const { client, service } = setupWithProductionTiming();
+          client.dismissProposal.mockImplementation(() => after(29_900, pending));
+          client.getProposal.mockImplementation(() => never());
+
+          const { out, ms } = await timed(() => service.dismissProposal({ proposalId: "p1", dismissReason: "duplicate" }));
+
+          expect(out).toEqual({ ok: true, decisionRecorded: false });
+          expect(ms).toBeLessThanOrEqual(50_000);
+        });
       });
 
       it("keeps reading through failed reads", async () => {

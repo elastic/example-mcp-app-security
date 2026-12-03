@@ -9,6 +9,7 @@ import React from "react";
 import classNames from "classnames";
 import type { AlertZeroProposalCard } from "../../../../shared/alert-zero-types";
 import { timeAgo } from "../../../../shared/theme";
+import { useClock } from "../../clock";
 import { AssigneeAvatars } from "./AssigneeAvatars";
 import {
   categoryBucket,
@@ -25,14 +26,15 @@ export interface ProposalCardProps {
   readonly card: AlertZeroProposalCard;
   readonly selected: boolean;
   readonly onSelect: (card: AlertZeroProposalCard) => void;
-  /** Shared clock so every card in a render agrees on what has expired. */
+  /** The time to word the deadline against; defaults to the view's shared clock. */
   readonly now?: number;
   /** Off when the card already sits under its investigation's heading. */
   readonly showInvestigation?: boolean;
 }
 
 export function ProposalCard({ card, selected, onSelect, now, showInvestigation = true }: ProposalCardProps) {
-  const expiry = expiryInfo(card.expiresAt, now);
+  const clock = useClock();
+  const expiry = expiryInfo(card.expiresAt, now ?? clock.now);
   const createdAt = new Date(card.createdAt);
   const revision = card.revision ?? 1;
   const targets = card.targets.slice(0, MAX_TARGETS);

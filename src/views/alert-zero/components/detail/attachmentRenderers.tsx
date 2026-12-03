@@ -19,6 +19,7 @@ import {
   taggedAlertsState,
   toReplacementMap,
   verdictLabel,
+  visualizationInfo,
 } from "./attachments";
 import {
   asArray,
@@ -281,10 +282,10 @@ function ImpactView({ data }: { readonly data: Data }) {
  * tag (`tags`, resolved by the server into `attachmentAlertIds`), or both.
  */
 function AlertsView({ data, attachmentId }: { readonly data: Data; readonly attachmentId: string }) {
-  const { attachmentAlertIds, attachmentAlertTotals, alertsTruncated } = useDetailContext();
+  const { attachmentAlertIds, attachmentAlertTotals, alertsTruncated, alertsError } = useDetailContext();
   const resolved = ownValue(attachmentAlertIds, attachmentId);
   const { listedIds, tags, resolvedIds } = alertsAttachmentRefs(data, resolved);
-  const tagged = taggedAlertsState(resolved, ownValue(attachmentAlertTotals, attachmentId));
+  const tagged = taggedAlertsState(resolved, ownValue(attachmentAlertTotals, attachmentId), Boolean(alertsError));
   const hasListed = listedIds.length > 0;
   const tagWord = tags.length === 1 ? "this tag" : "these tags";
   // Tagged alerts to list: the ones the server loaded, minus those the attachment already lists.
@@ -567,6 +568,46 @@ function GraphView({ data }: { readonly data: Data }) {
   );
 }
 
+export const VISUALIZATION_NOTE =
+  "This visualization can't be displayed here. Open the investigation in Kibana to see it.";
+
+const RENDERER_LABEL: Record<string, string> = {
+  lens: "Lens chart",
+  vega: "Vega chart",
+  custom_content: "Custom layout",
+};
+
+/**
+ * `visualization`: a Lens/Vega chart config or an LLM-authored HTML template.
+ * Neither is rendered or executed here; the template only appears as text
+ * inside the collapsed definition.
+ */
+function VisualizationView({ data }: { readonly data: Data }) {
+  const info = visualizationInfo(data);
+  const kind = [
+    info.renderer ? (ownValue(RENDERER_LABEL, info.renderer) ?? humanize(info.renderer)) : undefined,
+    info.chartType ? humanize(info.chartType) : undefined,
+  ].filter(Boolean);
+  return (
+    <div className="azd-verdict">
+      {info.title && <div className="azd-ad-title">{info.title}</div>}
+      <div className="azd-muted">{VISUALIZATION_NOTE}</div>
+      <Fields>
+        <Field label="Type">{kind.length > 0 && kind.join(" · ")}</Field>
+        <Field label="Shows">{info.request}</Field>
+        <Field label="Time range">{info.timeRange}</Field>
+      </Fields>
+      {info.esql && <CodeBlock code={info.esql} label="ES|QL query" />}
+      <ExtraKeys obj={data} known={info.knownKeys} title="Other fields" />
+      {info.definition !== undefined && (
+        <Collapsible title="Visualization definition (raw)">
+          <JsonBlock value={info.definition} label="visualization definition" />
+        </Collapsible>
+      )}
+    </div>
+  );
+}
+
 function ProposalAttachmentView({ attachment, data }: { readonly attachment: ConversationAttachment; readonly data: unknown }) {
   const id = proposalIdOfAttachment(attachment);
   const d = isRecord(data) ? data : {};
@@ -609,6 +650,8 @@ export function AttachmentBody({ attachment, data }: { readonly attachment: Conv
       return <EsqlView data={data} />;
     case "graph":
       return <GraphView data={data} />;
+    case "visualization":
+      return <VisualizationView data={data} />;
     default:
       return <GenericData data={data} />;
   }

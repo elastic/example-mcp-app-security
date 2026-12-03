@@ -263,7 +263,11 @@ export function ShowMore<T>({
 export function Markdown({ text, className }: { readonly text: string | undefined; readonly className?: string }) {
   const { api } = useDetailContext();
   const html = useMemo(() => renderSafeMarkdown(text), [text]);
-  if (!html) return null;
+  // Keep the same object across renders: React rewrites the element's content
+  // whenever this prop's identity changes, which would drop the reader's text
+  // selection each time the view's clock ticks.
+  const inner = useMemo(() => (html ? { __html: html } : undefined), [html]);
+  if (!inner) return null;
   return (
     <div
       className={classNames("markdown-body", className)}
@@ -274,7 +278,7 @@ export function Markdown({ text, className }: { readonly text: string | undefine
         const href = anchor.getAttribute("href") ?? "";
         if (/^https?:\/\//i.test(href)) api.openLink(href);
       }}
-      dangerouslySetInnerHTML={{ __html: html }}
+      dangerouslySetInnerHTML={inner}
     />
   );
 }
@@ -552,7 +556,18 @@ export function EntityChip({
 
 // ─── Alerts ──────────────────────────────────────────────────────────────
 
-export function AlertRow({ id, alert }: { readonly id: string; readonly alert?: EnrichedAlert }) {
+export const ALERT_DETAILS_NOT_LOADED = "Details not loaded";
+
+export function AlertRow({
+  id,
+  alert,
+  notLoaded = false,
+}: {
+  readonly id: string;
+  readonly alert?: EnrichedAlert;
+  /** The alert's details are missing because lookups failed, not because the alert is unknown. */
+  readonly notLoaded?: boolean;
+}) {
   const style = { "--azd-stripe": severityColor(alert?.severity) } as React.CSSProperties;
   return (
     <div className="azd-alert" style={style} title={alert?.index ? `${alert.index} / ${id}` : id}>
@@ -581,6 +596,7 @@ export function AlertRow({ id, alert }: { readonly id: string; readonly alert?: 
           </div>
         )}
         {alert?.reason && <div className="azd-alert-reason">{alert.reason}</div>}
+        {!alert && notLoaded && <div className="azd-alert-reason azd-muted">{ALERT_DETAILS_NOT_LOADED}</div>}
         {alert?.ruleName && <code className="azd-alert-id">{id}</code>}
       </div>
       <CopyButton text={id} label="alert id" />
@@ -589,7 +605,7 @@ export function AlertRow({ id, alert }: { readonly id: string; readonly alert?: 
 }
 
 export function AlertList({ ids, limit = 6 }: { readonly ids: readonly string[]; readonly limit?: number }) {
-  const { alerts } = useDetailContext();
+  const { alerts, alertsError } = useDetailContext();
   if (ids.length === 0) return <div className="azd-muted">No alert ids.</div>;
   return (
     <div className="azd-alert-list">
@@ -597,7 +613,9 @@ export function AlertList({ ids, limit = 6 }: { readonly ids: readonly string[];
         items={ids}
         limit={limit}
         noun="alerts"
-        render={(id, i) => <AlertRow key={`${id}-${i}`} id={id} alert={lookupAlert(alerts, id)} />}
+        render={(id, i) => (
+          <AlertRow key={`${id}-${i}`} id={id} alert={lookupAlert(alerts, id)} notLoaded={Boolean(alertsError)} />
+        )}
       />
     </div>
   );
