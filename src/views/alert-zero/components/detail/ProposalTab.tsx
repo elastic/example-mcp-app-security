@@ -9,15 +9,27 @@ import React from "react";
 import classNames from "classnames";
 import {
   DISMISS_REASON_LABELS,
+  isAwaitingDecision,
+  normalizeAssignees,
   type AlertZeroInvestigation,
   type AlertZeroProposalDetail,
   type DismissReason,
   type ProposalActionMetadata,
   type ResolvedUser,
 } from "../../../../shared/alert-zero-types";
+import { hasUnrecordedSubmission, isDecisionInFlight, isLiftedAndDecidable } from "../decide/decision";
 import { ActionInputView, RuleContextView, impactEntities } from "./ActionInputView";
 import { getUnmappedFields } from "./fieldCoverage";
-import { getPhaseMeta, humanize, safeJson, sentenceCase, userLabel, type BadgeTone } from "./helpers";
+import {
+  asStringArray,
+  getPhaseMeta,
+  humanize,
+  ownValue,
+  safeJson,
+  sentenceCase,
+  userLabel,
+  type BadgeTone,
+} from "./helpers";
 import {
   Badge,
   Callout,
@@ -54,7 +66,31 @@ const OUTCOME_TONE: Record<string, BadgeTone> = {
 
 function hasOutcomeFields(p: DetailProposal): boolean {
   return Boolean(
-    p.decision || p.decidedBy || p.decidedAt || p.dismissReason || p.rationale || p.executionError || p.supersededBy,
+    p.decision ||
+      p.decidedBy ||
+      p.decidedAt ||
+      p.decisionMode ||
+      p.dismissReason ||
+      p.rationale ||
+      p.executionError ||
+      p.supersededBy,
+  );
+}
+
+/** How the decision was reached. `auto` means a Worker's autonomy approved it and no human decided. */
+function DecisionMode({ proposal: p }: { readonly proposal: DetailProposal }) {
+  if (!p.decisionMode) return null;
+  if (p.decisionMode === "auto") {
+    return (
+      <Badge tone="primary" title="decisionMode: auto. A Worker's autonomy decided this. No human answered.">
+        {p.decision === "dismissed" ? "Auto-declined" : "Auto-approved"}
+      </Badge>
+    );
+  }
+  return (
+    <span className="azd-muted" title={`decisionMode: ${p.decisionMode}`}>
+      {p.decisionMode === "manual" ? "Decided by a person" : humanize(p.decisionMode)}
+    </span>
   );
 }
 
@@ -70,7 +106,14 @@ function OutcomeBanner({ proposal: p }: { readonly proposal: DetailProposal }) {
       <div className="azd-outcome-title">{meta.banner ?? meta.label}</div>
       {meta.hint && <div className="azd-outcome-hint">{meta.hint}</div>}
       <Fields>
-        <Field label="Decision">{p.decision && (p.decision === "dismissed" ? "Declined" : humanize(p.decision))}</Field>
+        <Field label="Decision">
+          {(p.decision || p.decisionMode) && (
+            <span className="azd-badges">
+              {p.decision && <span>{p.decision === "dismissed" ? "Declined" : humanize(p.decision)}</span>}
+              <DecisionMode proposal={p} />
+            </span>
+          )}
+        </Field>
         <Field label="Decided by">{p.decidedBy && <UserValue user={p.decidedBy} />}</Field>
         <Field label="Decided at">{p.decidedAt && <DateValue iso={p.decidedAt} />}</Field>
         <Field label="Decline reason">{reason}</Field>
@@ -93,11 +136,12 @@ function impactTone(impact: string | undefined): BadgeTone {
   return "hollow";
 }
 
-const KNOWN_ACTION_KEYS = ["name", "description", "category", "impact", "reversible", "approvalPolicy"];
+const KNOWN_ACTION_KEYS = ["name", "description", "category", "impact", "reversible", "approvalPolicy", "subject"];
 
 function WhatHappens({ detail, investigation }: { readonly detail: AlertZeroProposalDetail; readonly investigation?: AlertZeroInvestigation }) {
   const p = detail.proposal;
   const action = p.action;
+  const subjects = typeof action?.subject === "string" ? [action.subject] : asStringArray(action?.subject);
   const inputJson = safeJson(p.actionInput ?? {});
   return (
     <Section title="What happens if you approve" section="What happens if you approve">
@@ -115,6 +159,11 @@ function WhatHappens({ detail, investigation }: { readonly detail: AlertZeroProp
             {action?.approvalPolicy && (
               <Badge tone="hollow" title={`approvalPolicy: ${action.approvalPolicy}`}>
                 {POLICY_LABEL[action.approvalPolicy] ?? action.approvalPolicy}
+              </Badge>
+            )}
+            {subjects.length > 0 && (
+              <Badge tone="hollow" title={`subject: ${subjects.join(", ")}`}>
+                Acts on {subjects.map((s) => humanize(s).toLowerCase()).join(", ")}
               </Badge>
             )}
           </div>
@@ -202,13 +251,33 @@ function InvestigationSection({
   readonly investigation?: AlertZeroInvestigation;
   readonly assignees: readonly ResolvedUser[];
 }) {
-  const uids = p.conversationAssignees ?? investigation?.conversation.metadata?.assignees;
+  const metadata = investigation?.conversation.metadata;
+  const rawAssignees = p.conversationAssignees ?? metadata?.assignees;
+  const uids = rawAssignees === undefined ? undefined : normalizeAssignees(rawAssignees);
   const names = new Map(assignees.map((a) => [a.uid, a]));
   const entityNames = new Map(impactEntities(investigation).map((e) => [e.id, e.name]));
+  const status = p.conversationStatus ?? metadata?.status;
+  // A proposal still open on a closed investigation is unusual, so it is called out.
+  const closedWhileOpen = status === "closed" && isAwaitingDecision(p);
   return (
     <Section title="Investigation" section="Investigation">
       <Fields>
         <Field label="Title">{p.conversationTitle ?? investigation?.conversation.title}</Field>
+        <Field label="Status">
+          {status && (
+            <span className="azd-badges">
+              <Badge
+                tone={closedWhileOpen ? "warning" : status === "open" ? "primary" : "default"}
+                title={`investigation status: ${status}`}
+              >
+                {humanize(status)}
+              </Badge>
+              {closedWhileOpen && (
+                <span className="azd-muted">This investigation was closed while the proposal is still awaiting a decision.</span>
+              )}
+            </span>
+          )}
+        </Field>
         <Field label="Agent">{p.conversationAgentId && <code className="azd-mono">{p.conversationAgentId}</code>}</Field>
         <Field label="Assignees">
           {uids &&
@@ -241,6 +310,16 @@ function InvestigationSection({
   );
 }
 
+const GATE_LABEL: Record<string, string> = {
+  workflow: "Workflow gate",
+  none: "No gate",
+};
+
+const GATE_HINT: Record<string, string> = {
+  workflow: "a parked gate workflow records the decision",
+  none: "the proposals service records the decision directly",
+};
+
 function Provenance({ proposal: p, onShowAllFields }: { readonly proposal: DetailProposal; readonly onShowAllFields: () => void }) {
   const unknown = getUnmappedFields(p as unknown as Record<string, unknown>);
   return (
@@ -261,8 +340,50 @@ function Provenance({ proposal: p, onShowAllFields }: { readonly proposal: Detai
         <Field label="Created by">{p.createdBy && <UserValue user={p.createdBy} />}</Field>
         <Field label="Created">{p.createdAt && <DateValue iso={p.createdAt} />}</Field>
         <Field label="Expires">{p.expiresAt && <DateValue iso={p.expiresAt} />}</Field>
+        <Field label="Gate">
+          {p.gate && (
+            <span title={`gate: ${p.gate}`}>
+              {ownValue(GATE_LABEL, p.gate) ?? humanize(p.gate)}
+              {ownValue(GATE_HINT, p.gate) && <span className="azd-muted"> · {ownValue(GATE_HINT, p.gate)}</span>}
+            </span>
+          )}
+        </Field>
         <Field label="Workflow execution">
           {p.workflowExecutionId && <IdValue value={p.workflowExecutionId} label="workflow execution id" />}
+        </Field>
+        <Field label="Decision submitted">
+          {p.gateReleasedAt && (
+            <span title={`gateReleasedAt: ${p.gateReleasedAt}`}>
+              <DateValue iso={p.gateReleasedAt} />
+              {isDecisionInFlight(p) && <span className="azd-muted"> · the approval is being recorded</span>}
+              {hasUnrecordedSubmission(p) && (
+                <span className="azd-muted"> · that decision has not been recorded, so the proposal can still be decided</span>
+              )}
+            </span>
+          )}
+        </Field>
+        <Field label="Earlier approval lifted">
+          {p.liftedGateReleasedAt && (
+            <span title={`liftedGateReleasedAt: ${p.liftedGateReleasedAt}`}>
+              <DateValue iso={p.liftedGateReleasedAt} />
+              {isLiftedAndDecidable(p) && (
+                <span className="azd-muted"> · that approval did not go through, so the proposal can be decided again</span>
+              )}
+            </span>
+          )}
+        </Field>
+        <Field label="Resolve execution">
+          {p.resolveExecutionId && <IdValue value={p.resolveExecutionId} label="resolve execution id" />}
+        </Field>
+        <Field label="Action execution">
+          {p.actionExecutionId && <IdValue value={p.actionExecutionId} label="action execution id" />}
+        </Field>
+        <Field label="Decline reason">
+          {p.skipDiscardReason !== undefined && (
+            <span title={`skipDiscardReason: ${String(p.skipDiscardReason)}`}>
+              {p.skipDiscardReason ? "Not needed" : "Asked when declining"}
+            </span>
+          )}
         </Field>
       </Fields>
       {unknown.length > 0 && (

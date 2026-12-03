@@ -18,11 +18,13 @@ export const UNAVAILABLE_TITLE: Record<AlertZeroAvailabilityState, string> = {
   plugin_disabled: "Alert Zero isn't installed",
   disabled_in_space: "Alert Zero is off in this space",
   space_not_found: "Space not found",
+  space_unsupported: "Alert Zero isn't available in this space",
+  unauthorized: "Kibana rejected the API key",
   license: "Enterprise license required",
   serverless_tier: "Security Complete tier required",
   missing_privileges: "Missing privileges",
   dependencies_unavailable: "Alert Zero dependencies are unavailable",
-  unreachable: "Can't reach Kibana",
+  unreachable: "Couldn't load Alert Zero from Kibana",
 };
 
 export function advancedSettingsUrl(kibanaUrl: string, spaceId: string): string {

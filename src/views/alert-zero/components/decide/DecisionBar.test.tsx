@@ -21,10 +21,14 @@ import type { LoadedProposalDetail } from "../../types";
 import { ProposalDetail } from "../detail/ProposalDetail";
 import { FULL_PROPOSAL, makeDetail, makeInvestigation } from "../detail/testFixtures";
 import { DecisionBar } from "./DecisionBar";
+import { REASON_NOT_NEEDED_NOTE } from "./DeclineDialog";
 import {
   APPLY_POLL_INTERVAL_MS,
   APPLY_POLL_MAX_ATTEMPTS,
+  APPROVAL_LIFTED_MESSAGE,
   CONFLICT_MESSAGE,
+  CONFLICT_REFRESH_SUFFIX,
+  DECISION_IN_PROGRESS_REASON,
   FORBIDDEN_MESSAGE,
   NO_PRIVILEGE_REASON,
   OTHER_RATIONALE_REQUIRED,
@@ -44,10 +48,16 @@ function awaiting(overrides: Partial<DetailProposal> = {}): DetailProposal {
     decision: undefined,
     decidedBy: undefined,
     decidedAt: undefined,
+    decisionMode: undefined,
     dismissReason: undefined,
     rationale: undefined,
     executionError: undefined,
     supersededBy: undefined,
+    skipDiscardReason: undefined,
+    gateReleasedAt: undefined,
+    liftedGateReleasedAt: undefined,
+    actionExecutionId: undefined,
+    resolveExecutionId: undefined,
     ...overrides,
   };
 }
@@ -73,12 +83,15 @@ function callsTo(api: ReturnType<typeof makeApi>, name: string): Record<string, 
 function renderBar(api: AlertZeroApi, loaded: LoadedProposalDetail) {
   const reload = vi.fn();
   const onDecided = vi.fn();
-  const utils = render(
+  const bar = (next: LoadedProposalDetail) => (
     <ToastProvider>
-      <DecisionBar loaded={loaded} reload={reload} api={api} spaceId={SPACE} onDecided={onDecided} />
-    </ToastProvider>,
+      <DecisionBar loaded={next} reload={reload} api={api} spaceId={SPACE} onDecided={onDecided} />
+    </ToastProvider>
   );
-  return { ...utils, reload, onDecided };
+  const utils = render(bar(loaded));
+  /** Hand the bar a reloaded proposal, as the detail pane does after `reload()`. */
+  const rerenderBar = (next: LoadedProposalDetail) => utils.rerender(bar(next));
+  return { ...utils, reload, onDecided, rerenderBar };
 }
 
 function openApprove(): HTMLElement {
@@ -129,6 +142,192 @@ describe("DecisionBar — awaiting a decision", () => {
       detail: detailFor(awaiting({ decision: "approved", status: "succeeded" })),
     });
     expect(container).toBeEmptyDOMElement();
+  });
+
+  it("keeps a gated proposal decidable when its gate mark stayed behind after a resume that did not complete", () => {
+    for (const gate of ["workflow", undefined] as const) {
+      const proposal = awaiting({ gate, gateReleasedAt: "2026-10-09T13:12:00.000Z" });
+      const { unmount } = renderBar(makeApi(), { detail: detailFor(proposal) });
+      expect(screen.queryByText(DECISION_IN_PROGRESS_REASON)).toBeNull();
+      expect(screen.queryByText(/in progress/i)).toBeNull();
+      expect(screen.getByRole("button", { name: "Decline" })).toBeEnabled();
+      expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+      expect(openApprove()).toBeInTheDocument();
+      unmount();
+    }
+  });
+
+  it("sends the approval for a gated proposal whose gate mark stayed behind", async () => {
+    const proposal = awaiting({ gate: "workflow", gateReleasedAt: "2026-10-09T13:12:00.000Z" });
+    const api = makeApi({
+      [ALERT_ZERO_APP_TOOLS.approve]: () => recorded({ ...proposal, decision: "approved", status: "succeeded" }),
+    });
+    renderBar(api, { detail: detailFor(proposal) });
+    fireEvent.click(within(openApprove()).getByRole("button", { name: "Approve and run" }));
+    await waitFor(() => expect(callsTo(api, ALERT_ZERO_APP_TOOLS.approve)).toHaveLength(1));
+  });
+
+  it("shows a decision in progress and disables both buttons on a gateless proposal being decided", () => {
+    const api = makeApi();
+    renderBar(api, { detail: detailFor(awaiting({ gate: "none", gateReleasedAt: "2026-10-09T13:12:00.000Z" })) });
+    const status = screen.getByText(DECISION_IN_PROGRESS_REASON);
+    expect(status).toHaveAttribute("role", "status");
+    expect(status.textContent).toMatch(/^Decision in progress/);
+    for (const name of ["Decline", "Approve"]) {
+      const button = screen.getByRole("button", { name });
+      expect(button).toBeDisabled();
+      expect(button).toHaveAttribute("aria-describedby", status.id);
+      fireEvent.click(button);
+    }
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(api.callTool).not.toHaveBeenCalled();
+  });
+
+  it("lets the user decide again after an approval was lifted", () => {
+    renderBar(makeApi(), { detail: detailFor(awaiting({ gate: "none", liftedGateReleasedAt: "2026-10-09T13:05:00.000Z" })) });
+    expect(screen.queryByText(DECISION_IN_PROGRESS_REASON)).toBeNull();
+    expect(screen.queryByText(APPROVAL_LIFTED_MESSAGE)).toBeNull();
+    expect(screen.getByRole("button", { name: "Decline" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+  });
+});
+
+describe("DecisionBar — approval lifted mid-session", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const RELEASED_AT = "2026-10-09T13:12:00.000Z";
+  const gateless = () => awaiting({ gate: "none" });
+  const inFlight = (): DetailProposal => ({ ...gateless(), gateReleasedAt: RELEASED_AT });
+  const lifted = (): DetailProposal => ({ ...gateless(), liftedGateReleasedAt: RELEASED_AT });
+
+  async function advance(ms: number) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  }
+
+  async function approve() {
+    fireEvent.click(within(openApprove()).getByRole("button", { name: "Approve and run" }));
+    await advance(0);
+  }
+
+  it("offers Approve and Decline again as soon as a poll sees the approval lifted", async () => {
+    const polls = [inFlight(), lifted()];
+    const api = makeApi({
+      [ALERT_ZERO_APP_TOOLS.approve]: () => ({ ok: true, decisionRecorded: false, proposal: inFlight() }),
+      [ALERT_ZERO_APP_TOOLS.detail]: () => detailFor(polls.length > 1 ? polls.shift()! : polls[0]),
+    });
+    const { reload, onDecided } = renderBar(api, { detail: detailFor(gateless()) });
+    await approve();
+    expect(screen.getByText("Recording your decision…")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    await advance(APPLY_POLL_INTERVAL_MS);
+    expect(screen.getByText("Recording your decision…")).toBeInTheDocument();
+    expect(screen.queryByText(APPROVAL_LIFTED_MESSAGE)).toBeNull();
+
+    await advance(APPLY_POLL_INTERVAL_MS);
+    expect(screen.getAllByText(APPROVAL_LIFTED_MESSAGE)).toHaveLength(1);
+    expect(screen.queryByText("Recording your decision…")).toBeNull();
+    expect(screen.getByRole("button", { name: "Decline" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+    expect(reload).toHaveBeenCalledTimes(2);
+    expect(onDecided).toHaveBeenCalledTimes(2);
+
+    await advance(APPLY_POLL_INTERVAL_MS * 5);
+    expect(callsTo(api, ALERT_ZERO_APP_TOOLS.detail)).toHaveLength(2);
+
+    await approve();
+    expect(callsTo(api, ALERT_ZERO_APP_TOOLS.approve)).toHaveLength(2);
+  });
+
+  it("reopens once, without a second toast, when the reloaded proposal then shows the same lifted approval", async () => {
+    const polls = [lifted()];
+    const api = makeApi({
+      [ALERT_ZERO_APP_TOOLS.approve]: () => ({ ok: true, decisionRecorded: false, proposal: inFlight() }),
+      [ALERT_ZERO_APP_TOOLS.detail]: () => detailFor(polls[0]),
+    });
+    const { rerenderBar } = renderBar(api, { detail: detailFor(gateless()) });
+    await approve();
+    rerenderBar({ detail: detailFor(inFlight()) });
+    expect(screen.getByText("Recording your decision…")).toBeInTheDocument();
+
+    await advance(APPLY_POLL_INTERVAL_MS);
+    rerenderBar({ detail: detailFor(lifted()) });
+    expect(screen.getAllByText(APPROVAL_LIFTED_MESSAGE)).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+  });
+
+  it("offers the buttons again when a reload shows the approval lifted after the user stopped watching", async () => {
+    const api = makeApi({
+      [ALERT_ZERO_APP_TOOLS.approve]: () => ({ ok: true, decisionRecorded: false, proposal: inFlight() }),
+      [ALERT_ZERO_APP_TOOLS.detail]: () => detailFor(inFlight()),
+    });
+    const { rerenderBar } = renderBar(api, { detail: detailFor(gateless()) });
+    await approve();
+    fireEvent.click(screen.getByRole("button", { name: "Stop watching" }));
+    rerenderBar({ detail: detailFor(inFlight()) });
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Decline" })).toBeNull();
+
+    rerenderBar({ detail: detailFor(lifted()) });
+    expect(screen.getByText(APPROVAL_LIFTED_MESSAGE)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Decline" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+    await advance(APPLY_POLL_INTERVAL_MS * 3);
+    expect(callsTo(api, ALERT_ZERO_APP_TOOLS.detail)).toHaveLength(0);
+  });
+
+  it("stays hidden after a decline, which nothing lifts", async () => {
+    const proposal = gateless();
+    const api = makeApi({ [ALERT_ZERO_APP_TOOLS.dismiss]: () => recorded({ ...proposal, decision: "dismissed" }) });
+    const { rerenderBar } = renderBar(api, { detail: detailFor(proposal) });
+    fireEvent.click(within(openDecline()).getByRole("button", { name: "Decline" }));
+    await advance(0);
+    rerenderBar({ detail: detailFor(proposal) });
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Decline" })).toBeNull();
+    expect(screen.queryByText(APPROVAL_LIFTED_MESSAGE)).toBeNull();
+  });
+});
+
+describe("DecisionBar — to-do proposals", () => {
+  const todo = () =>
+    awaiting({ category: "todo", actionWorkflowId: undefined, actionInput: undefined, action: undefined, impact: "low" });
+
+  it("labels approve as Mark as applied and records the approval without running anything", async () => {
+    const proposal = todo();
+    const api = makeApi({ [ALERT_ZERO_APP_TOOLS.approve]: () => recorded({ ...proposal, decision: "approved", status: "no_action" }) });
+    const { reload, onDecided } = renderBar(api, { detail: detailFor(proposal) });
+
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Decline" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Mark as applied" }));
+    const dialog = screen.getByRole("dialog", { name: `Mark "${TITLE}" as applied?` });
+    expect(dialog.textContent).toContain("records that you carried out the work yourself; nothing runs");
+    expect(dialog.textContent).not.toContain("This will run:");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Mark as applied" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(callsTo(api, ALERT_ZERO_APP_TOOLS.approve)).toEqual([
+      { proposalId: proposal.id, actionInput: undefined, rationale: undefined, spaceId: SPACE },
+    ]);
+    expect(screen.getByText("Marked as applied")).toBeInTheDocument();
+    expect(screen.queryByText(/Applying…/)).toBeNull();
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(onDecided).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps Approve for other categories", () => {
+    renderBar(makeApi(), { detail: detailFor(awaiting({ category: "configure" })) });
+    expect(screen.getByRole("button", { name: "Approve" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Mark as applied" })).toBeNull();
   });
 });
 
@@ -234,17 +433,31 @@ describe("DecisionBar — approve", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("closes and refreshes on a 409 conflict", async () => {
+  it("shows Kibana's message, closes and refreshes on a 409 conflict", async () => {
+    const kibanaMessage = "Proposal [prop-current-0002] is already being decided: its gate has no unclaimed step waiting";
     const api = makeApi({
       [ALERT_ZERO_APP_TOOLS.approve]: () => ({
         ok: false,
         decisionRecorded: false,
         httpStatus: 409,
-        error: "Kibana returned 409: actionInput does not match",
+        error: kibanaMessage,
       }),
     });
     const { reload, onDecided } = renderBar(api, { detail: detailFor(awaiting()) });
     fireEvent.click(within(openApprove()).getByRole("button", { name: "Approve and run" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByText(`${kibanaMessage}. ${CONFLICT_REFRESH_SUFFIX}`)).toBeInTheDocument();
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(onDecided).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to a generic line when a 409 carries no message, for declines too", async () => {
+    const api = makeApi({
+      [ALERT_ZERO_APP_TOOLS.dismiss]: () => ({ ok: false, decisionRecorded: false, httpStatus: 409 }),
+    });
+    const { reload, onDecided } = renderBar(api, { detail: detailFor(awaiting()) });
+    fireEvent.click(within(openDecline()).getByRole("button", { name: "Decline" }));
 
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(screen.getByText(CONFLICT_MESSAGE)).toBeInTheDocument();
@@ -332,6 +545,41 @@ describe("DecisionBar — decline", () => {
       rationale: undefined,
       spaceId: SPACE,
     });
+  });
+
+  it("needs no reason when the proposal says so, sending no_reason by default", async () => {
+    const proposal = awaiting({ skipDiscardReason: true });
+    const api = makeApi({ [ALERT_ZERO_APP_TOOLS.dismiss]: () => recorded({ ...proposal, decision: "dismissed" }) });
+    renderBar(api, { detail: detailFor(proposal) });
+    const dialog = openDecline();
+
+    expect(within(dialog).getByText(REASON_NOT_NEEDED_NOTE)).toBeInTheDocument();
+    expect(within(dialog).queryAllByRole("radio")).toHaveLength(0);
+    expect(within(dialog).getByRole("textbox", { name: /Rationale/ })).toHaveFocus();
+    const confirm = within(dialog).getByRole("button", { name: "Decline" });
+    expect(confirm).toBeEnabled();
+    fireEvent.click(confirm);
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(callsTo(api, ALERT_ZERO_APP_TOOLS.dismiss)).toEqual([
+      { proposalId: proposal.id, dismissReason: "no_reason", rationale: undefined, spaceId: SPACE },
+    ]);
+  });
+
+  it("still lets the user add a reason when none is needed", async () => {
+    const proposal = awaiting({ skipDiscardReason: true });
+    const api = makeApi({ [ALERT_ZERO_APP_TOOLS.dismiss]: () => recorded() });
+    renderBar(api, { detail: detailFor(proposal) });
+    const dialog = openDecline();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /Add a reason \(optional\)/ }));
+    expect(within(dialog).getAllByRole("radio").map((r) => (r as HTMLInputElement).value)).toEqual([...DISMISS_REASONS]);
+    expect(within(dialog).getByRole("radio", { name: "No reason" })).toBeChecked();
+    fireEvent.click(within(dialog).getByRole("radio", { name: "Handled elsewhere" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Decline" }));
+
+    await waitFor(() => expect(callsTo(api, ALERT_ZERO_APP_TOOLS.dismiss)).toHaveLength(1));
+    expect(callsTo(api, ALERT_ZERO_APP_TOOLS.dismiss)[0]).toMatchObject({ dismissReason: "handled_elsewhere" });
   });
 
   it("tells the user when the decision is submitted but not recorded yet", async () => {

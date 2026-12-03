@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-import { describe, it, expect, vi, type MockedObject } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi, type MockedObject } from "vitest";
 import { AlertZeroService } from "./alertZeroService.js";
 import { KibanaHttpError } from "../kibana-client/index.js";
 import { createMockAlertZeroClient } from "../../test/helpers/mockServiceClients.js";
@@ -70,6 +70,12 @@ function conversation(overrides: Partial<Conversation> = {}): Conversation {
 
 function setup() {
   const alertZeroClient = createMockAlertZeroClient();
+  const client = vi.mocked(alertZeroClient);
+  // A Security space with the setting off, and no investigation impact.
+  client.getSpace.mockResolvedValue({ id: "default", name: "Default", solution: "security" });
+  client.getAlertZeroSetting.mockResolvedValue(false);
+  client.listInvestigations.mockResolvedValue({ results: [] });
+
   const logger = { warn: vi.fn() };
   const sleep = vi.fn().mockResolvedValue(undefined);
   const service = new AlertZeroService({
@@ -77,11 +83,35 @@ function setup() {
     kibanaUrl: `${KIBANA_URL}/`,
     logger,
     sleep,
-    pollAttempts: 3,
-    pollIntervalMs: 10,
+    // Three reads (at 0, 1 and 2 s) with a `sleep` that returns at once.
+    pollIntervalMs: 1_000,
+    pollTimeoutMs: 2_000,
   });
-  return { client: vi.mocked(alertZeroClient), logger, sleep, service };
+  return { client, logger, sleep, service };
 }
+
+/** The service as the server builds it: production read-back timing and the real `sleep`. */
+function setupWithProductionTiming() {
+  const alertZeroClient = createMockAlertZeroClient();
+  const service = new AlertZeroService({ alertZeroClient, kibanaUrl: KIBANA_URL, logger: { warn: vi.fn() } });
+  return { client: vi.mocked(alertZeroClient), service };
+}
+
+/** A 404 as Kibana's base-path check sends it: a bare "Not Found" body. */
+function bareNotFound(): KibanaHttpError {
+  return new KibanaHttpError("Kibana [test] 404: Not Found", 404, "Not Found");
+}
+
+const PRIVILEGES_REMEDIATION =
+  "Grant the API key's role these Kibana feature privileges: AlertZero (Read), " +
+  "Proposed Actions (Read; All to approve or decline), Agent Builder (Read) and Agentic Investigations (Read).";
+const KIBANA_URL_REMEDIATION =
+  "Check the Kibana URL in the cluster configuration, including the base path " +
+  "if Kibana is served under one (server.basePath).";
+const NO_KIBANA_API_REASON = `No Kibana API answered at ${KIBANA_URL} (404).`;
+const SOLUTION_VIEW_REMEDIATION =
+  "Use a space with the Security solution view (Stack Management → Spaces), " +
+  "or change this space's solution view to Security.";
 
 type MockedClient = MockedObject<AlertZeroClient>;
 
@@ -124,6 +154,8 @@ describe("AlertZeroService", () => {
         canDecide: true,
         investigationCount: 10,
       });
+      expect(client.getSpace).not.toHaveBeenCalled();
+      expect(client.getAlertZeroSetting).not.toHaveBeenCalled();
     });
 
     it("reports canRead/canDecide false when capabilities can't be read", async () => {
@@ -196,69 +228,405 @@ describe("AlertZeroService", () => {
         state: "plugin_disabled",
         available: false,
         reason: "Alert Zero isn't installed or is switched off for this Kibana.",
-        remediation:
-          "Set xpack.alertzero.enabled, xpack.proposals.enabled and xpack.agenticInvestigations.enabled " +
-          "to true in kibana.yml and restart Kibana.",
         httpStatus: 404,
         canRead: false,
       });
+      expect(status.remediation).toBe(
+        "Alert Zero is on by default in current Kibana, so check that xpack.alertzero.enabled, " +
+          "xpack.proposals.enabled and xpack.agenticInvestigations.enabled are not set to false in kibana.yml " +
+          "(older builds need them set to true), then restart Kibana. " +
+          "Serverless projects need the Security Complete tier."
+      );
+      expect(client.getSpace).not.toHaveBeenCalled();
     });
 
-    it("is missing_privileges on a 404 when alertzero.show is false", async () => {
-      const { client, service } = setup();
-      client.getCapabilities.mockResolvedValue({ ...CAPS, alertzero: { show: false } });
-      client.getInvestigationsCount.mockRejectedValue(httpError(404, "Not Found"));
+    describe("a 404 from the gate", () => {
+      const DISABLED_REMEDIATION = (spaceId: string): string =>
+        `Enable the "securitySolution:enableAlertZero" Advanced Setting (Stack Management → Advanced Settings) in space "${spaceId}". ` +
+        "If the setting is already on, the space needs the Security solution view (newer Kibana also accepts Classic).";
+      const AMBIGUOUS_REASON = (spaceId: string): string =>
+        `Alert Zero isn't available in space "${spaceId}": the securitySolution:enableAlertZero setting is off, ` +
+        "or this Kibana doesn't support the space's solution view.";
 
-      const status = await service.getStatus();
+      function gate404(caps: Record<string, Record<string, unknown>> = CAPS) {
+        const ctx = setup();
+        ctx.client.getCapabilities.mockResolvedValue(caps);
+        ctx.client.getInvestigationsCount.mockRejectedValue(httpError(404, "Not Found"));
+        return ctx;
+      }
 
-      expect(status.state).toBe("missing_privileges");
-      expect(status.remediation).toMatch(/Alert Zero \(read\), Proposed Actions \(read; all to approve\/decline\) and Agent Builder \(read\)/);
-    });
+      it("is disabled_in_space when the setting is off in a Security space", async () => {
+        const { client, service } = gate404();
+        client.getSpace.mockResolvedValue({ id: "sumo-demo", solution: "security" });
+        client.getAlertZeroSetting.mockResolvedValue(false);
 
-    it("is disabled_in_space on a 404 when the capability is present", async () => {
-      const { client, service } = setup();
-      client.getCapabilities.mockResolvedValue(CAPS);
-      client.getInvestigationsCount.mockRejectedValue(httpError(404, "Not Found"));
+        const status = await service.getStatus({ spaceId: "sumo-demo" });
 
-      const status = await service.getStatus({ spaceId: "sumo-demo" });
-
-      expect(client.getInvestigationsCount).toHaveBeenCalledWith("sumo-demo");
-      expect(status).toMatchObject({
-        state: "disabled_in_space",
-        spaceId: "sumo-demo",
-        reason: 'Alert Zero is turned off in space "sumo-demo".',
-        remediation:
-          'Enable the "securitySolution:enableAlertZero" Advanced Setting (Stack Management → Advanced Settings) in space "sumo-demo".',
-        httpStatus: 404,
+        expect(client.getInvestigationsCount).toHaveBeenCalledWith("sumo-demo");
+        expect(client.getSpace).toHaveBeenCalledWith("sumo-demo");
+        expect(client.getAlertZeroSetting).toHaveBeenCalledWith("sumo-demo");
+        expect(status).toMatchObject({
+          state: "disabled_in_space",
+          available: false,
+          spaceId: "sumo-demo",
+          reason: 'Alert Zero is turned off in space "sumo-demo".',
+          remediation: DISABLED_REMEDIATION("sumo-demo"),
+          httpStatus: 404,
+        });
       });
-    });
 
-    it("is space_not_found when a 404'd non-default space doesn't exist", async () => {
-      const { client, service } = setup();
-      client.getCapabilities.mockResolvedValue(CAPS);
-      client.getInvestigationsCount.mockRejectedValue(httpError(404, "Not Found"));
-      client.spaceExists.mockResolvedValue(false);
+      it("reads the space and the setting for the default space too", async () => {
+        const { client, service } = gate404();
 
-      const status = await service.getStatus({ spaceId: "no-such-space" });
+        const status = await service.getStatus();
 
-      expect(client.spaceExists).toHaveBeenCalledWith("no-such-space");
-      expect(status).toMatchObject({
-        state: "space_not_found",
-        available: false,
-        reason: 'Space "no-such-space" doesn\'t exist in this Kibana.',
-        httpStatus: 404,
+        expect(client.getSpace).toHaveBeenCalledWith("default");
+        expect(client.getAlertZeroSetting).toHaveBeenCalledWith("default");
+        expect(status.state).toBe("disabled_in_space");
+        expect(status.remediation).toBe(DISABLED_REMEDIATION("default"));
       });
-    });
 
-    it("keeps disabled_in_space when the space lookup fails or the space is default", async () => {
-      const { client, service } = setup();
-      client.getCapabilities.mockResolvedValue(CAPS);
-      client.getInvestigationsCount.mockRejectedValue(httpError(404, "Not Found"));
-      client.spaceExists.mockRejectedValue(httpError(500, "boom"));
+      it.each([
+        ["es", "Elasticsearch"],
+        ["oblt", "Observability"],
+        ["vectordb", "Vector Database"],
+        ["some-future-view", "some-future-view"],
+      ])(
+        "is space_unsupported when the space uses the %s solution view, naming it %j, whatever the setting says",
+        async (solution, label) => {
+          for (const setting of [true, false, undefined]) {
+            const { client, service } = gate404();
+            client.getSpace.mockResolvedValue({ id: "obs", solution });
+            client.getAlertZeroSetting.mockResolvedValue(setting);
 
-      expect((await service.getStatus({ spaceId: "sumo-demo" })).state).toBe("disabled_in_space");
-      expect((await service.getStatus()).state).toBe("disabled_in_space");
-      expect(client.spaceExists).toHaveBeenCalledTimes(1);
+            const status = await service.getStatus({ spaceId: "obs" });
+
+            expect(status).toMatchObject({
+              state: "space_unsupported",
+              available: false,
+              spaceId: "obs",
+              reason: `Alert Zero isn't available in space "obs" because it uses the ${label} solution view.`,
+              remediation: SOLUTION_VIEW_REMEDIATION,
+              httpStatus: 404,
+            });
+          }
+        }
+      );
+
+      it.each([
+        ["classic", { id: "legacy", solution: "classic" }],
+        ["no", { id: "legacy" }],
+      ])("is space_unsupported when the setting is on in a space with the %s solution view", async (_label, space) => {
+        const { client, service } = gate404();
+        client.getSpace.mockResolvedValue(space);
+        client.getAlertZeroSetting.mockResolvedValue(true);
+
+        const status = await service.getStatus({ spaceId: "legacy" });
+
+        expect(status).toMatchObject({
+          state: "space_unsupported",
+          available: false,
+          reason:
+            'Alert Zero is turned on in space "legacy" but this Kibana only supports it in spaces that use the Security solution view.',
+          remediation: SOLUTION_VIEW_REMEDIATION,
+          httpStatus: 404,
+        });
+      });
+
+      it.each([
+        ["a Security", { id: "legacy", solution: "security" }],
+        ["a classic", { id: "legacy", solution: "classic" }],
+        ["an unreadable", undefined],
+      ])("says Alert Zero is turned off when the setting is known to be off in %s space", async (_label, space) => {
+        const { client, service } = gate404();
+        if (space) client.getSpace.mockResolvedValue(space);
+        else client.getSpace.mockRejectedValue(httpError(500, "boom"));
+        client.getAlertZeroSetting.mockResolvedValue(false);
+
+        const status = await service.getStatus({ spaceId: "legacy" });
+
+        expect(status).toMatchObject({
+          state: "disabled_in_space",
+          reason: 'Alert Zero is turned off in space "legacy".',
+          remediation: DISABLED_REMEDIATION("legacy"),
+          httpStatus: 404,
+        });
+      });
+
+      it.each([
+        ["classic", { id: "legacy", solution: "classic" }],
+        ["no", { id: "legacy" }],
+      ])(
+        "doesn't claim it is turned off when the setting can't be read in a space with the %s solution view",
+        async (_label, space) => {
+          const { client, service } = gate404();
+          client.getSpace.mockResolvedValue(space);
+          client.getAlertZeroSetting.mockRejectedValue(httpError(403, "Forbidden"));
+
+          const status = await service.getStatus({ spaceId: "legacy" });
+
+          expect(status).toMatchObject({
+            state: "disabled_in_space",
+            reason: AMBIGUOUS_REASON("legacy"),
+            remediation: DISABLED_REMEDIATION("legacy"),
+            httpStatus: 404,
+          });
+        }
+      );
+
+      it("says it appears to be turned off when the setting can't be read in a Security space", async () => {
+        const { client, service } = gate404();
+        client.getSpace.mockResolvedValue({ id: "sec", solution: "security" });
+        client.getAlertZeroSetting.mockRejectedValue(httpError(403, "Forbidden"));
+
+        const status = await service.getStatus({ spaceId: "sec" });
+
+        expect(status).toMatchObject({
+          state: "disabled_in_space",
+          reason: 'Alert Zero appears to be turned off in space "sec".',
+          remediation: DISABLED_REMEDIATION("sec"),
+          httpStatus: 404,
+        });
+      });
+
+      it("reports an unexplained 404 when the setting is on in a Security space", async () => {
+        const { client, service } = gate404();
+        client.getSpace.mockResolvedValue({ id: "sec", solution: "security" });
+        client.getAlertZeroSetting.mockResolvedValue(true);
+
+        const status = await service.getStatus({ spaceId: "sec" });
+
+        expect(status).toMatchObject({
+          state: "unreachable",
+          available: false,
+          reason:
+            'Kibana answered 404 for Alert Zero in space "sec" although the securitySolution:enableAlertZero setting is on and the space uses the Security solution view.',
+          remediation: "Check the Kibana server log, and that Kibana finished starting.",
+          httpStatus: 404,
+        });
+      });
+
+      it("is space_not_found when a non-default space definitely doesn't exist", async () => {
+        const { client, service } = gate404();
+        client.getSpace.mockResolvedValue(undefined);
+        client.getAlertZeroSetting.mockResolvedValue(true);
+
+        const status = await service.getStatus({ spaceId: "no-such-space" });
+
+        expect(client.getSpace).toHaveBeenCalledWith("no-such-space");
+        expect(status).toMatchObject({
+          state: "space_not_found",
+          available: false,
+          reason: 'Space "no-such-space" doesn\'t exist in this Kibana.',
+          remediation: "Check the space id (Stack Management → Spaces), or omit spaceId to use the default space.",
+          httpStatus: 404,
+        });
+      });
+
+      it("never reports the default space as not found", async () => {
+        const { client, service } = gate404();
+        client.getSpace.mockResolvedValue(undefined);
+
+        expect((await service.getStatus()).state).toBe("disabled_in_space");
+      });
+
+      describe("when the Kibana URL isn't the root of Kibana's API (e.g. a missing base path)", () => {
+        const NO_KIBANA_API = {
+          state: "unreachable",
+          available: false,
+          reason: NO_KIBANA_API_REASON,
+          remediation: KIBANA_URL_REMEDIATION,
+          httpStatus: 404,
+          canRead: false,
+          canDecide: false,
+        };
+
+        /** Every route answers 404, as Kibana does outside its base path. */
+        function nothingAnswers() {
+          const ctx = setup();
+          ctx.client.getCapabilities.mockRejectedValue(bareNotFound());
+          ctx.client.getInvestigationsCount.mockRejectedValue(bareNotFound());
+          ctx.client.getSpace.mockResolvedValue(undefined);
+          ctx.client.getAlertZeroSetting.mockRejectedValue(bareNotFound());
+          return ctx;
+        }
+
+        it("is unreachable, pointing at the URL, for the default space", async () => {
+          const { service } = nothingAnswers();
+
+          const status = await service.getStatus();
+
+          expect(status).toMatchObject({ ...NO_KIBANA_API, spaceId: "default" });
+          expect(status).not.toHaveProperty("investigationCount");
+        });
+
+        it("is unreachable, not space_not_found, for any other space", async () => {
+          const { service } = nothingAnswers();
+
+          expect(await service.getStatus({ spaceId: "soc" })).toMatchObject({ ...NO_KIBANA_API, spaceId: "soc" });
+        });
+
+        it("is unreachable when capabilities failed another way and the default space, which always exists, is not found", async () => {
+          const { client, service } = nothingAnswers();
+          client.getCapabilities.mockRejectedValue(httpError(502, "Bad Gateway"));
+
+          expect(await service.getStatus()).toMatchObject(NO_KIBANA_API);
+        });
+
+        it("lists nothing and carries the same status", async () => {
+          const { client, service } = nothingAnswers();
+
+          const out = await service.listOpenProposals();
+
+          expect(out.status).toMatchObject(NO_KIBANA_API);
+          expect(out.proposals).toEqual([]);
+          expect(client.getProposalsByCategory).not.toHaveBeenCalled();
+        });
+      });
+
+      it("still reports a missing non-default space when capabilities answered", async () => {
+        const { client, service } = gate404();
+        client.getSpace.mockResolvedValue(undefined);
+        client.getAlertZeroSetting.mockRejectedValue(bareNotFound());
+
+        const status = await service.getStatus({ spaceId: "no-such-space" });
+
+        expect(status).toMatchObject({
+          state: "space_not_found",
+          reason: 'Space "no-such-space" doesn\'t exist in this Kibana.',
+          httpStatus: 404,
+        });
+      });
+
+      it("still reports a missing non-default space when capabilities failed without a 404", async () => {
+        const { client, service } = gate404();
+        client.getCapabilities.mockRejectedValue(httpError(500, "boom"));
+        client.getSpace.mockResolvedValue(undefined);
+
+        expect((await service.getStatus({ spaceId: "no-such-space" })).state).toBe("space_not_found");
+      });
+
+      it("blames the solution view, hedged, when the setting is on but the space can't be read", async () => {
+        const { client, service } = gate404();
+        client.getSpace.mockRejectedValue(httpError(403, "Unauthorized to get sumo-demo space"));
+        client.getAlertZeroSetting.mockResolvedValue(true);
+
+        const status = await service.getStatus({ spaceId: "sumo-demo" });
+
+        expect(status).toMatchObject({
+          state: "space_unsupported",
+          reason:
+            'Alert Zero is turned on in space "sumo-demo" but Kibana still answers 404, most likely because ' +
+            "this Kibana doesn't support the space's solution view (the space couldn't be read to confirm).",
+          remediation: SOLUTION_VIEW_REMEDIATION,
+          httpStatus: 404,
+        });
+      });
+
+      it("still diagnoses an unsupported solution view when the setting can't be read", async () => {
+        const { client, service } = gate404();
+        client.getSpace.mockResolvedValue({ id: "obs", solution: "oblt" });
+        client.getAlertZeroSetting.mockRejectedValue(httpError(403, "Forbidden"));
+
+        expect((await service.getStatus({ spaceId: "obs" })).state).toBe("space_unsupported");
+      });
+
+      it("names both possible causes when neither the space nor the setting can be read", async () => {
+        const { client, service } = gate404();
+        client.getSpace.mockRejectedValue(httpError(500, "boom"));
+        client.getAlertZeroSetting.mockRejectedValue(new TypeError("socket hang up"));
+
+        const status = await service.getStatus({ spaceId: "sumo-demo" });
+
+        expect(status).toMatchObject({
+          state: "disabled_in_space",
+          reason: AMBIGUOUS_REASON("sumo-demo"),
+          remediation: DISABLED_REMEDIATION("sumo-demo"),
+          httpStatus: 404,
+        });
+      });
+
+      describe("when alertzero.show is false", () => {
+        const HIDDEN = { ...CAPS, alertzero: { show: false } };
+        const HIDDEN_REASON = (spaceId: string): string =>
+          `The API key can't see Alert Zero in space "${spaceId}": its role has no AlertZero privilege in this space, or the feature is hidden there.`;
+        const HIDDEN_REMEDIATION =
+          `${PRIVILEGES_REMEDIATION} If the role already has them, check the space's solution view ` +
+          "and feature visibility (Stack Management → Spaces).";
+
+        it("is missing_privileges, blaming neither the role nor the space alone, in a Security space that hides nothing", async () => {
+          const { client, service } = gate404(HIDDEN);
+          client.getSpace.mockResolvedValue({ id: "sec", solution: "security", disabledFeatures: ["apm", "enterpriseSearch"] });
+
+          const status = await service.getStatus({ spaceId: "sec" });
+
+          expect(status).toMatchObject({
+            state: "missing_privileges",
+            available: false,
+            reason: HIDDEN_REASON("sec"),
+            remediation: HIDDEN_REMEDIATION,
+            httpStatus: 404,
+          });
+          expect(client.getSpace).toHaveBeenCalledWith("sec");
+          expect(client.getAlertZeroSetting).not.toHaveBeenCalled();
+        });
+
+        it("is space_unsupported when the space uses a non-Security solution view", async () => {
+          const { client, service } = gate404(HIDDEN);
+          // Kibana lists the features a solution view hides in `disabledFeatures`.
+          client.getSpace.mockResolvedValue({ id: "obs", solution: "oblt", disabledFeatures: ["alertzero", "siemV5"] });
+
+          const status = await service.getStatus({ spaceId: "obs" });
+
+          expect(status).toMatchObject({
+            state: "space_unsupported",
+            reason: 'Alert Zero isn\'t available in space "obs" because it uses the Observability solution view.',
+            remediation: SOLUTION_VIEW_REMEDIATION,
+            httpStatus: 404,
+          });
+        });
+
+        it.each([
+          ["classic", { id: "legacy", solution: "classic", disabledFeatures: ["dashboard", "alertzero"] }],
+          ["no", { id: "legacy", disabledFeatures: ["alertzero"] }],
+        ])(
+          "is space_unsupported when a space with the %s solution view hides the AlertZero feature",
+          async (_label, space) => {
+            const { client, service } = gate404(HIDDEN);
+            client.getSpace.mockResolvedValue(space);
+
+            const status = await service.getStatus({ spaceId: "legacy" });
+
+            expect(status).toMatchObject({
+              state: "space_unsupported",
+              available: false,
+              reason: 'Alert Zero is hidden in space "legacy" by the space\'s feature visibility.',
+              remediation:
+                "Turn the AlertZero feature back on for this space (Stack Management → Spaces → feature visibility).",
+              httpStatus: 404,
+            });
+          }
+        );
+
+        it.each([
+          ["the space is classic and hides nothing", () => Promise.resolve({ id: "legacy", solution: "classic", disabledFeatures: [] })],
+          ["the space lists no disabled features", () => Promise.resolve({ id: "legacy" })],
+          ["the space lookup fails", () => Promise.reject(httpError(403, "Unauthorized to get legacy space"))],
+          ["the space isn't found", () => Promise.resolve(undefined)],
+        ])("stays missing_privileges with the two-cause reason when %s", async (_case, lookup) => {
+          const { client, service } = gate404(HIDDEN);
+          client.getSpace.mockImplementation(lookup);
+
+          const status = await service.getStatus({ spaceId: "legacy" });
+
+          expect(status).toMatchObject({
+            state: "missing_privileges",
+            reason: HIDDEN_REASON("legacy"),
+            remediation: HIDDEN_REMEDIATION,
+            httpStatus: 404,
+          });
+        });
+      });
     });
 
     it("is missing_privileges when Alert Zero answers but proposals can't be read", async () => {
@@ -271,7 +639,93 @@ describe("AlertZeroService", () => {
       expect(status.state).toBe("missing_privileges");
       expect(status.available).toBe(false);
       expect(status.reason).toBe(`The API key can use Alert Zero in space "default" but can't read its proposals.`);
-      expect(status.remediation).toMatch(/Proposed Actions/);
+      expect(status.remediation).toBe(PRIVILEGES_REMEDIATION);
+    });
+
+    describe("a key without Agent Builder (Read)", () => {
+      const NO_AGENT_BUILDER = { ...CAPS, agentBuilder: { show: false } };
+      const REASON =
+        "The API key can list Alert Zero proposals but can't read the investigations behind them: " +
+        "its role lacks Agent Builder (Read).";
+
+      it("is missing_privileges with canRead false, while the queue stays available", async () => {
+        const { client, service } = setup();
+        client.getCapabilities.mockResolvedValue(NO_AGENT_BUILDER);
+        client.getInvestigationsCount.mockResolvedValue({ total: 39 });
+
+        const status = await service.getStatus();
+
+        expect(status).toEqual({
+          state: "missing_privileges",
+          available: true,
+          spaceId: "default",
+          reason: REASON,
+          remediation: PRIVILEGES_REMEDIATION,
+          canRead: false,
+          canDecide: true,
+          investigationCount: 39,
+        });
+      });
+
+      it("still lists the queue, and says what is missing in the notice", async () => {
+        const { client, service } = setup();
+        client.getCapabilities.mockResolvedValue(NO_AGENT_BUILDER);
+        client.getInvestigationsCount.mockResolvedValue({ total: 39 });
+        serveCategories(client, { respond: [item({ id: "a" })] });
+
+        const out = await service.listOpenProposals();
+
+        expect(out.proposals.map((p) => p.id)).toEqual(["a"]);
+        expect(out.totalAwaitingDecision).toBe(1);
+        expect(out.status).toMatchObject({ state: "missing_privileges", available: true, canRead: false });
+        expect(out.notice).toBe(REASON);
+      });
+
+      it("reports unreadable proposals first when both are missing", async () => {
+        const { client, service } = setup();
+        client.getCapabilities.mockResolvedValue({
+          ...NO_AGENT_BUILDER,
+          proposals: { showProposals: false, decideProposals: false },
+        });
+        client.getInvestigationsCount.mockResolvedValue({ total: 39 });
+
+        const status = await service.getStatus();
+
+        expect(status).toMatchObject({
+          state: "missing_privileges",
+          available: false,
+          canRead: false,
+          reason: `The API key can use Alert Zero in space "default" but can't read its proposals.`,
+        });
+      });
+
+      it.each([
+        ["Kibana doesn't report the Agent Builder capability", { alertzero: CAPS.alertzero, proposals: CAPS.proposals }],
+        ["the capability has no show flag", { ...CAPS, agentBuilder: {} }],
+        ["the capability is on", CAPS],
+      ])("asserts nothing when %s", async (_case, caps) => {
+        const { client, service } = setup();
+        client.getCapabilities.mockResolvedValue(caps);
+        client.getInvestigationsCount.mockResolvedValue({ total: 39 });
+
+        const status = await service.getStatus();
+
+        expect(status).toMatchObject({
+          state: "enabled",
+          available: true,
+          canRead: true,
+          reason: "Alert Zero is enabled.",
+        });
+        expect(status.remediation).toBeUndefined();
+      });
+
+      it("adds no notice to the list when Alert Zero is fully enabled", async () => {
+        const { client, service } = setup();
+        enable(client);
+        serveCategories(client, { respond: [item()] });
+
+        expect((await service.listOpenProposals()).notice).toBeUndefined();
+      });
     });
 
     it("maps a 404 to disabled_in_space when capabilities failed", async () => {
@@ -285,7 +739,10 @@ describe("AlertZeroService", () => {
     it.each([
       ["AlertZero requires the Security Complete subscription.", "serverless_tier"],
       ["AlertZero requires an active Enterprise license.", "license"],
-      ["API [GET /internal/alertzero/investigations/count] is unauthorized for user", "missing_privileges"],
+      [
+        "API [GET /internal/alertzero/investigations/count] is unauthorized for user, this action is granted by the Kibana privileges [alertzero_read]",
+        "missing_privileges",
+      ],
     ])("maps a 403 with %j to %s", async (message, state) => {
       const { client, service } = setup();
       client.getCapabilities.mockResolvedValue(CAPS);
@@ -308,7 +765,26 @@ describe("AlertZeroService", () => {
       expect(status.reason).toBe("The API key isn't allowed to use Alert Zero: is unauthorized for user");
     });
 
-    it("is dependencies_unavailable on a 503", async () => {
+    it.each([
+      ["a proxy's", "Service Unavailable"],
+      ["a starting Kibana's", "Kibana server is not ready yet."],
+      ["an empty", undefined],
+    ])("is unreachable, not dependencies_unavailable, on %s 503", async (_label, message) => {
+      const { client, service } = setup();
+      client.getCapabilities.mockResolvedValue(CAPS);
+      client.getInvestigationsCount.mockRejectedValue(httpError(503, message));
+
+      const status = await service.getStatus();
+
+      expect(status.state).toBe("unreachable");
+      expect(status.available).toBe(false);
+      expect(status.httpStatus).toBe(503);
+      expect(status.reason).toMatch(new RegExp(`^Kibana returned an error checking Alert Zero at ${KIBANA_URL}: `));
+      if (message) expect(status.reason).toContain(message);
+      expect(status.remediation).toBeUndefined();
+    });
+
+    it("is dependencies_unavailable on the gate's 503", async () => {
       const { client, service } = setup();
       client.getCapabilities.mockResolvedValue(CAPS);
       client.getInvestigationsCount.mockRejectedValue(httpError(503, "AlertZero dependencies are unavailable."));
@@ -317,9 +793,31 @@ describe("AlertZeroService", () => {
 
       expect(status.state).toBe("dependencies_unavailable");
       expect(status.httpStatus).toBe(503);
-      for (const word of ["agentBuilder", "proposals", "agenticInvestigations", "service accounts"]) {
-        expect(status.remediation).toContain(word);
-      }
+      expect(status.remediation).toBe(
+        "A required plugin (agentBuilder, proposals, agenticInvestigations) or Kibana service accounts " +
+          "(xpack.security.serviceAccounts.enabled) is disabled; re-enable it and restart Kibana."
+      );
+    });
+
+    it("is unauthorized when Kibana rejects the API key, whatever capabilities say", async () => {
+      const { client, service } = setup();
+      client.getCapabilities.mockRejectedValue(httpError(401, "unable to authenticate with provided credentials"));
+      client.getInvestigationsCount.mockRejectedValue(
+        httpError(401, "unable to authenticate with provided credentials")
+      );
+
+      const status = await service.getStatus();
+
+      expect(status).toMatchObject({
+        state: "unauthorized",
+        available: false,
+        httpStatus: 401,
+        canRead: false,
+        canDecide: false,
+        reason: `Kibana at ${KIBANA_URL} rejected the API key: it is invalid, expired or was deleted.`,
+      });
+      expect(status.remediation).toContain("Create a new API key");
+      expect(client.getSpace).not.toHaveBeenCalled();
     });
 
     it("is unreachable with Kibana's message for any other status", async () => {
@@ -504,6 +1002,191 @@ describe("AlertZeroService", () => {
       expect(out.notice).toMatch(/Couldn't identify the current user/);
       expect((await service.listOpenProposals({ scope: "all" })).notice).toBeUndefined();
     });
+
+    it("lists and counts only rows awaiting a decision, though Kibana also returns executing ones", async () => {
+      const { client, service } = setup();
+      enable(client);
+      serveCategories(client, {
+        respond: [
+          item({ id: "waiting" }),
+          item({ id: "running", status: "executing", decision: "approved" }),
+          item({ id: "running-no-decision", status: "executing" }),
+        ],
+        configure: [item({ id: "cfg-running", category: "configure", status: "executing", decision: "approved" })],
+      });
+
+      const out = await service.listOpenProposals();
+
+      expect(out.proposals.map((p) => p.id)).toEqual(["waiting"]);
+      expect(out.countsByCategory).toEqual({ respond: 1, investigate: 0, configure: 0 });
+      expect(out.totalAwaitingDecision).toBe(1);
+      expect(out.truncated).toBe(false);
+    });
+
+    it("passes the investigation status through to the card", async () => {
+      const { client, service } = setup();
+      enable(client);
+      serveCategories(client, { respond: [item({ id: "closed-inv", conversationStatus: "closed" }), item({ id: "open-inv" })] });
+
+      const out = await service.listOpenProposals();
+
+      expect(out.proposals.find((p) => p.id === "closed-inv")?.investigationStatus).toBe("closed");
+      expect(out.proposals.find((p) => p.id === "open-inv")?.investigationStatus).toBeUndefined();
+    });
+
+    it("reads a single assignee Kibana stored as a bare string", async () => {
+      const { client, service } = setup();
+      enable(client);
+      client.getCurrentUserProfile.mockResolvedValue({ uid: "me", user: { username: "elastic" } });
+      client.bulkGetUserProfiles.mockResolvedValue([{ uid: "me", user: { username: "elastic" } }]);
+      serveCategories(client, {
+        respond: [
+          item({ id: "single", conversationAssignees: "me" as unknown as string[] }),
+          item({ id: "none", conversationAssignees: undefined as unknown as string[] }),
+        ],
+      });
+
+      const mine = await service.listOpenProposals({ scope: "mine" });
+
+      expect(client.bulkGetUserProfiles).toHaveBeenCalledWith(["me"], "default");
+      expect(mine.proposals.map((p) => p.id)).toEqual(["single"]);
+      expect(mine.proposals[0].assignees).toEqual([{ uid: "me", username: "elastic" }]);
+      expect(mine.proposals[0].assignedToMe).toBe(true);
+
+      const unassigned = await service.listOpenProposals({ scope: "unassigned" });
+      expect(unassigned.proposals.map((p) => p.id)).toEqual(["none"]);
+    });
+
+    describe("entityIds backfill", () => {
+      it("fills entityIds from each investigation's impact, one lookup per distinct conversation", async () => {
+        const { client, logger, service } = setup();
+        enable(client);
+        serveCategories(client, {
+          respond: [
+            item({ id: "a1", conversationId: "c1" }),
+            item({ id: "a2", conversationId: "c1" }),
+            item({ id: "b", conversationId: "c2" }),
+            item({ id: "decided", conversationId: "c-decided", decision: "approved" }),
+          ],
+          investigate: [
+            item({ id: "c", conversationId: "c3", category: "investigate" }),
+            item({ id: "d", conversationId: "c4", category: "investigate" }),
+            item({ id: "legacy", conversationId: "c5", category: "investigate", entityIds: ["host:from-row"] }),
+          ],
+        });
+        client.listInvestigations.mockResolvedValue({
+          results: [
+            { id: "c1", impact: { entities: [{ id: "host:win-01" }, { id: "user:jsmith" }] } },
+            { id: "c2", impact: { entities: [] } },
+            { id: "c3" },
+            { id: "unrelated", impact: { entities: [{ id: "host:other" }] } },
+          ],
+        });
+
+        const out = await service.listOpenProposals({ spaceId: "sec" });
+
+        expect(client.listInvestigations).toHaveBeenCalledTimes(1);
+        const [ids, space] = client.listInvestigations.mock.calls[0];
+        expect([...ids].sort()).toEqual(["c1", "c2", "c3", "c4"]);
+        expect(space).toBe("sec");
+        const entityIds = Object.fromEntries(out.proposals.map((p) => [p.id, p.entityIds]));
+        expect(entityIds).toEqual({
+          a1: ["host:win-01", "user:jsmith"],
+          a2: ["host:win-01", "user:jsmith"],
+          b: [],
+          c: undefined,
+          d: undefined,
+          legacy: ["host:from-row"],
+        });
+        expect(logger.warn).not.toHaveBeenCalled();
+      });
+
+      it("skips the lookup when nothing awaits a decision", async () => {
+        const { client, service } = setup();
+        enable(client);
+        serveCategories(client, { respond: [item({ decision: "approved" })] });
+
+        await service.listOpenProposals();
+
+        expect(client.listInvestigations).not.toHaveBeenCalled();
+      });
+
+      it("looks conversations up 100 at a time, the highest-priority first, up to 300", async () => {
+        const { client, service } = setup();
+        enable(client);
+        const rows = Array.from({ length: 350 }, (_, i) => item({ id: `r${i}`, conversationId: `c${i}`, impact: "low", confidence: "low" }));
+        rows[349] = item({ id: "r349", conversationId: "c349", impact: "critical", confidence: "high" });
+        serveCategories(client, { respond: rows });
+        client.listInvestigations.mockImplementation(async (ids) => ({
+          results: ids.map((id) => ({ id, impact: { entities: [{ id: `host:${id}` }] } })),
+        }));
+
+        const out = await service.listOpenProposals();
+
+        const chunks = client.listInvestigations.mock.calls.map(([ids]) => ids);
+        expect(chunks.map((ids) => ids.length)).toEqual([100, 100, 100]);
+        expect(chunks[0][0]).toBe("c349");
+        expect(new Set(chunks.flat()).size).toBe(300);
+        expect(out.proposals).toHaveLength(350);
+        expect(out.proposals[0]).toMatchObject({ id: "r349", entityIds: ["host:c349"] });
+        expect(out.proposals.filter((p) => p.entityIds === undefined)).toHaveLength(50);
+      });
+
+      it("only warns when the lookup is refused, and still returns the list", async () => {
+        const { client, logger, service } = setup();
+        enable(client);
+        serveCategories(client, { respond: [item({ id: "a", conversationId: "c1" })] });
+        client.listInvestigations.mockRejectedValue(
+          httpError(403, "API [GET /internal/investigations/investigations] is unauthorized for user")
+        );
+
+        const out = await service.listOpenProposals();
+
+        expect(out.status.available).toBe(true);
+        expect(out.proposals.map((p) => p.id)).toEqual(["a"]);
+        expect(out.proposals[0].entityIds).toBeUndefined();
+        expect(out.totalAwaitingDecision).toBe(1);
+        expect(logger.warn).toHaveBeenCalledTimes(1);
+        expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("is unauthorized for user"));
+      });
+
+      it("keeps what loaded when one chunk fails", async () => {
+        const { client, logger, service } = setup();
+        enable(client);
+        serveCategories(client, {
+          respond: Array.from({ length: 150 }, (_, i) => item({ id: `r${i}`, conversationId: `c${i}` })),
+        });
+        client.listInvestigations
+          .mockResolvedValueOnce({ results: [{ id: "c0", impact: { entities: [{ id: "host:a" }] } }] })
+          .mockRejectedValueOnce(new TypeError("socket hang up"));
+
+        const out = await service.listOpenProposals();
+
+        expect(out.proposals).toHaveLength(150);
+        expect(out.proposals.find((p) => p.id === "r0")?.entityIds).toEqual(["host:a"]);
+        expect(logger.warn).toHaveBeenCalledTimes(1);
+      });
+
+      it.each([
+        ["no results", {}],
+        ["results that aren't a list", { results: 5 }],
+        ["results as an object", { results: { c1: {} } }],
+        ["no body", undefined],
+        ["null rows and malformed entities", { results: [null, { id: "c1", impact: { entities: "host:a" } }, { impact: {} }] }],
+      ])("still returns the list, without entityIds, when the lookup answers with %s", async (_case, body) => {
+        const { client, service } = setup();
+        enable(client);
+        serveCategories(client, { respond: [item({ id: "a", conversationId: "c1" })] });
+        client.listInvestigations.mockResolvedValue(body as never);
+
+        const out = await service.listOpenProposals();
+
+        expect(out.status.available).toBe(true);
+        expect(out.proposals.map((p) => p.id)).toEqual(["a"]);
+        expect(out.proposals[0].entityIds).toBeUndefined();
+        expect(out.totalAwaitingDecision).toBe(1);
+      });
+    });
   });
 
   it("getProposal delegates with the default space", async () => {
@@ -561,6 +1244,21 @@ describe("AlertZeroService", () => {
       expect(out).toMatchObject({ kibanaUrl: KIBANA_URL, spaceId: "sec", canDecide: true });
       expect(out.ruleContext).toBeUndefined();
       expect(client.getRuleById).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["a bare string", "u1", ["u1"]],
+      ["absent", undefined, []],
+    ])("reads conversation assignees stored as %s", async (_case, assignees, expected) => {
+      const { client, service } = setup();
+      client.getProposal.mockResolvedValue(v2);
+      client.listProposalsByConversation.mockResolvedValue({ proposals: [v2], total: 1 });
+      client.getCapabilities.mockResolvedValue(CAPS);
+      client.getConversation.mockResolvedValue(conversation({ metadata: { status: "open", assignees } }));
+
+      const out = await service.getProposalDetail({ proposalId: "v2" });
+
+      expect(out.proposal.conversationAssignees).toEqual(expected);
     });
 
     it("orders a failed attempt before the clone that re-offers it, even when revision and createdAt tie", async () => {
@@ -748,6 +1446,9 @@ describe("AlertZeroService", () => {
       });
       expect(out.alerts[SHORT]).toMatchObject({ id: SHORT, index: "idx", ruleName: "Nested", host: "SRV-02" });
       expect(Object.keys(out.alerts).sort()).toEqual([FULL, SHORT].sort());
+      expect(client.searchAlertsByTags).not.toHaveBeenCalled();
+      expect(out).not.toHaveProperty("attachmentAlertIds");
+      expect(out).not.toHaveProperty("alertsTruncated");
       expect(out.links).toEqual({
         alertZero: `${KIBANA_URL}/s/sec/app/alertzero?selectedConversationId=c1`,
         agentBuilder: `${KIBANA_URL}/s/sec/app/agent_builder/agents/elastic-ai-agent/conversations/c1`,
@@ -779,14 +1480,283 @@ describe("AlertZeroService", () => {
       });
       client.searchAlertsByIds.mockResolvedValue([]);
 
-      await service.getInvestigation({ conversationId: "c1" });
+      const capped = await service.getInvestigation({ conversationId: "c1" });
       expect(client.searchAlertsByIds.mock.calls[0][0]).toHaveLength(200);
+      expect(capped.alertsTruncated).toBe(true);
 
       client.searchAlertsByIds.mockClear();
       client.getConversationAttachments.mockResolvedValue({ results: [attachment("platform.proposal", { proposalId: "p" })] });
       const out = await service.getInvestigation({ conversationId: "c1" });
       expect(client.searchAlertsByIds).not.toHaveBeenCalled();
       expect(out.alerts).toEqual({});
+      expect(out).not.toHaveProperty("alertsTruncated");
+    });
+
+    it("reads a single assignee Kibana stored as a bare string", async () => {
+      const { client, service } = setup();
+      client.getConversation.mockResolvedValue(conversation({ metadata: { status: "open", assignees: "u1" } }));
+      client.getConversationAttachments.mockResolvedValue({ results: [] });
+      client.bulkGetUserProfiles.mockResolvedValue([{ uid: "u1", user: { username: "analyst" } }]);
+
+      const out = await service.getInvestigation({ conversationId: "c1" });
+
+      expect(client.bulkGetUserProfiles).toHaveBeenCalledWith(["u1"], "default");
+      expect(out.assignees).toEqual([{ uid: "u1", username: "analyst" }]);
+    });
+
+    describe("alerts referenced by workflow tag", () => {
+      const TAG = "az:triage_investigation:c1";
+
+      function hit(id: string, source: Record<string, unknown> = {}) {
+        return { _id: id, _index: "alerts-idx", _source: source };
+      }
+
+      function setupInvestigation(attachments: ConversationAttachment[]) {
+        const ctx = setup();
+        ctx.client.getConversation.mockResolvedValue(conversation({ metadata: {} }));
+        ctx.client.getConversationAttachments.mockResolvedValue({ results: attachments });
+        ctx.client.searchAlertsByIds.mockResolvedValue([]);
+        return ctx;
+      }
+
+      it("resolves a tag-only attachment and maps it to the alerts it matched", async () => {
+        const tagged = attachment("security.alerts", { tags: [TAG] }, { id: "tagged" });
+        const { client, service } = setupInvestigation([tagged]);
+        client.searchAlertsByTags.mockResolvedValue({
+          hits: [
+            hit("t1", { "kibana.alert.rule.name": "Malware", "kibana.alert.severity": "high", host: { name: "WIN-01" } }),
+            hit("t2", { "kibana.alert.rule.name": "Ransomware" }),
+          ],
+          total: 2,
+        });
+
+        const out = await service.getInvestigation({ conversationId: "c1" });
+
+        expect(client.searchAlertsByIds).not.toHaveBeenCalled();
+        expect(client.searchAlertsByTags).toHaveBeenCalledTimes(1);
+        const [tags, fields, size] = client.searchAlertsByTags.mock.calls[0];
+        expect(tags).toEqual([TAG]);
+        expect(fields).toEqual(expect.arrayContaining(["kibana.alert.rule.name", "host.name", "@timestamp"]));
+        expect(size).toBe(100);
+        expect(out.attachmentAlertIds).toEqual({ tagged: ["t1", "t2"] });
+        expect(out.attachmentAlertTotals).toEqual({ tagged: 2 });
+        expect(out.alerts).toEqual({
+          t1: expect.objectContaining({ id: "t1", index: "alerts-idx", ruleName: "Malware", severity: "high", host: "WIN-01" }),
+          t2: expect.objectContaining({ id: "t2", ruleName: "Ransomware" }),
+        });
+        expect(out).not.toHaveProperty("alertsTruncated");
+      });
+
+      it("handles an attachment with both alertIds and tags, plus id-only and inactive ones", async () => {
+        const both = attachment("security.alerts", { alertIds: ["listed"], tags: [TAG] }, { id: "both" });
+        const idsOnly = attachment("security.alerts", { alertIds: ["plain"] }, { id: "ids-only" });
+        const inactive = attachment("security.alerts", { tags: ["old-tag"] }, { id: "inactive", active: false });
+        const { client, service } = setupInvestigation([both, idsOnly, inactive]);
+        client.searchAlertsByIds.mockResolvedValue([
+          hit("listed", { "kibana.alert.rule.name": "By id" }),
+          hit("plain", { "kibana.alert.rule.name": "Plain" }),
+        ]);
+        client.searchAlertsByTags.mockImplementation(async (tags) =>
+          tags[0] === TAG
+            ? { hits: [hit("listed", { "kibana.alert.rule.name": "By tag" }), hit("extra")], total: 2 }
+            : { hits: [hit("old")], total: 1 }
+        );
+
+        const out = await service.getInvestigation({ conversationId: "c1" });
+
+        expect([...client.searchAlertsByIds.mock.calls[0][0]].sort()).toEqual(["listed", "plain"]);
+        expect(client.searchAlertsByTags.mock.calls.map(([tags]) => tags)).toEqual([[TAG], ["old-tag"]]);
+        expect(out.attachmentAlertIds).toEqual({ both: ["listed", "extra"], inactive: ["old"] });
+        expect(out.attachmentAlertTotals).toEqual({ both: 2, inactive: 1 });
+        expect(Object.keys(out.alerts).sort()).toEqual(["extra", "listed", "old", "plain"]);
+        expect(out.alerts.listed.ruleName).toBe("By id");
+        expect(out).not.toHaveProperty("alertsTruncated");
+      });
+
+      it("uses the tags of the attachment's current version", async () => {
+        const versioned: ConversationAttachment = {
+          id: "versioned",
+          type: "security.alerts",
+          current_version: 2,
+          versions: [
+            { version: 1, data: { tags: ["stale"] } },
+            { version: 2, data: { tags: [TAG, "", 7] } },
+          ],
+        };
+        const { client, service } = setupInvestigation([versioned]);
+        client.searchAlertsByTags.mockResolvedValue({ hits: [], total: 0 });
+
+        const out = await service.getInvestigation({ conversationId: "c1" });
+
+        expect(client.searchAlertsByTags.mock.calls.map(([tags]) => tags)).toEqual([[TAG]]);
+        expect(out.attachmentAlertIds).toEqual({ versioned: [] });
+        expect(out.attachmentAlertTotals).toEqual({ versioned: 0 });
+        expect(out.alerts).toEqual({});
+        expect(out).not.toHaveProperty("alertsTruncated");
+      });
+
+      it("reports the total and flags alertsTruncated when a tag matches more alerts than were loaded", async () => {
+        const { client, service } = setupInvestigation([attachment("security.alerts", { tags: [TAG] }, { id: "tagged" })]);
+        client.searchAlertsByTags.mockResolvedValue({
+          hits: Array.from({ length: 100 }, (_, i) => hit(`t${i}`)),
+          total: 412,
+        });
+
+        const out = await service.getInvestigation({ conversationId: "c1" });
+
+        expect(out.attachmentAlertIds?.tagged).toHaveLength(100);
+        expect(out.attachmentAlertTotals).toEqual({ tagged: 412 });
+        expect(Object.keys(out.alerts)).toHaveLength(100);
+        expect(out.alertsTruncated).toBe(true);
+      });
+
+      it("shares the 200-alert budget between listed and tagged alerts, still reporting totals once it is spent", async () => {
+        const listed = Array.from({ length: 150 }, (_, i) => `id-${i}`);
+        const { client, service } = setupInvestigation([
+          attachment("security.alerts", { alertIds: listed }, { id: "listed" }),
+          attachment("security.alerts", { tags: ["first"] }, { id: "first" }),
+          attachment("security.alerts", { tags: ["second"] }, { id: "second" }),
+        ]);
+        client.searchAlertsByIds.mockResolvedValue(listed.map((id) => hit(id)));
+        client.searchAlertsByTags.mockImplementation(async (tags, _fields, size) => ({
+          hits: Array.from({ length: size }, (_, i) => hit(`${tags[0]}-${i}`)),
+          total: 60,
+        }));
+
+        const out = await service.getInvestigation({ conversationId: "c1" });
+
+        expect(Object.keys(out.alerts)).toHaveLength(200);
+        expect(out.attachmentAlertIds?.first).toHaveLength(50);
+        expect(out.attachmentAlertIds?.second).toEqual([]);
+        expect(out.attachmentAlertTotals).toEqual({ first: 60, second: 60 });
+        for (const id of [...(out.attachmentAlertIds?.first ?? []), ...(out.attachmentAlertIds?.second ?? [])]) {
+          expect(out.alerts).toHaveProperty([id]);
+        }
+        expect(out.alertsTruncated).toBe(true);
+      });
+
+      it("reports a total, not 'no alerts', for a tag when the listed alerts already spent the budget", async () => {
+        const listed = Array.from({ length: 200 }, (_, i) => `id-${i}`);
+        const { client, service } = setupInvestigation([
+          attachment("security.alerts", { alertIds: listed, tags: [TAG] }, { id: "both" }),
+        ]);
+        client.searchAlertsByIds.mockResolvedValue(listed.map((id) => hit(id)));
+        client.searchAlertsByTags.mockImplementation(async (_tags, _fields, size) => ({
+          hits: Array.from({ length: size }, (_, i) => hit(`t${i}`)),
+          total: 37,
+        }));
+
+        const out = await service.getInvestigation({ conversationId: "c1" });
+
+        expect(Object.keys(out.alerts)).toHaveLength(200);
+        expect(out.attachmentAlertIds).toEqual({ both: [] });
+        expect(out.attachmentAlertTotals).toEqual({ both: 37 });
+        expect(out.alertsTruncated).toBe(true);
+      });
+
+      it("searches once for attachments that share a tag set, whatever the order of the tags", async () => {
+        const { client, service } = setupInvestigation([
+          attachment("security.alerts", { tags: ["a", "b"] }, { id: "first" }),
+          attachment("security.alerts", { tags: ["b", "a", "a"] }, { id: "second" }),
+          attachment("security.alerts", { tags: ["a"] }, { id: "third" }),
+        ]);
+        client.searchAlertsByTags.mockImplementation(async (tags) =>
+          tags.length === 2 ? { hits: [hit("ab-1"), hit("ab-2")], total: 2 } : { hits: [hit("a-1")], total: 1 }
+        );
+
+        const out = await service.getInvestigation({ conversationId: "c1" });
+
+        expect(client.searchAlertsByTags.mock.calls.map(([tags]) => tags)).toEqual([["a", "b"], ["a"]]);
+        expect(out.attachmentAlertIds).toEqual({ first: ["ab-1", "ab-2"], second: ["ab-1", "ab-2"], third: ["a-1"] });
+        expect(out.attachmentAlertTotals).toEqual({ first: 2, second: 2, third: 1 });
+        expect(out).not.toHaveProperty("alertsTruncated");
+      });
+
+      it("searches at most 10 distinct tag sets, leaving the rest unresolved and flagged", async () => {
+        const { client, service } = setupInvestigation(
+          Array.from({ length: 12 }, (_, i) => attachment("security.alerts", { tags: [`tag-${i}`] }, { id: `att-${i}` }))
+        );
+        client.searchAlertsByTags.mockImplementation(async (tags) => ({ hits: [hit(`alert-${tags[0]}`)], total: 1 }));
+
+        const out = await service.getInvestigation({ conversationId: "c1" });
+
+        const resolved = Array.from({ length: 10 }, (_, i) => `att-${i}`);
+        expect(client.searchAlertsByTags).toHaveBeenCalledTimes(10);
+        expect(Object.keys(out.attachmentAlertIds ?? {})).toEqual(resolved);
+        expect(Object.keys(out.attachmentAlertTotals ?? {})).toEqual(resolved);
+        expect(out.attachmentAlertIds?.["att-9"]).toEqual(["alert-tag-9"]);
+        expect(Object.keys(out.alerts)).toHaveLength(10);
+        expect(out.alertsTruncated).toBe(true);
+      });
+
+      it("runs the tag searches concurrently", async () => {
+        const { client, service } = setupInvestigation(
+          Array.from({ length: 4 }, (_, i) => attachment("security.alerts", { tags: [`tag-${i}`] }, { id: `att-${i}` }))
+        );
+        let inFlight = 0;
+        let peak = 0;
+        client.searchAlertsByTags.mockImplementation(async () => {
+          peak = Math.max(peak, ++inFlight);
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          inFlight--;
+          return { hits: [], total: 0 };
+        });
+
+        const out = await service.getInvestigation({ conversationId: "c1" });
+
+        expect(peak).toBe(4);
+        expect(Object.keys(out.attachmentAlertIds ?? {})).toHaveLength(4);
+      });
+
+      it("keeps the alerts listed by id when a tag search fails", async () => {
+        const { client, logger, service } = setupInvestigation([
+          attachment("security.alerts", { alertIds: ["listed"], tags: [TAG] }, { id: "both" }),
+        ]);
+        client.searchAlertsByIds.mockResolvedValue([hit("listed")]);
+        client.searchAlertsByTags.mockRejectedValue(new Error("es down"));
+
+        const out = await service.getInvestigation({ conversationId: "c1" });
+
+        expect(Object.keys(out.alerts)).toEqual(["listed"]);
+        expect(out).not.toHaveProperty("attachmentAlertIds");
+        expect(out).not.toHaveProperty("attachmentAlertTotals");
+        expect(out).not.toHaveProperty("alertsTruncated");
+        expect(logger.warn).toHaveBeenCalledTimes(1);
+        expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("es down"));
+      });
+
+      it("resolves the tag sets whose search succeeded when another one fails", async () => {
+        const { client, logger, service } = setupInvestigation([
+          attachment("security.alerts", { tags: ["broken"] }, { id: "broken" }),
+          attachment("security.alerts", { tags: ["fine"] }, { id: "fine" }),
+        ]);
+        client.searchAlertsByTags.mockImplementation(async (tags) => {
+          if (tags[0] === "broken") throw new Error("shard failure");
+          return { hits: [hit("f1")], total: 1 };
+        });
+
+        const out = await service.getInvestigation({ conversationId: "c1" });
+
+        expect(out.attachmentAlertIds).toEqual({ fine: ["f1"] });
+        expect(out.attachmentAlertTotals).toEqual({ fine: 1 });
+        expect(Object.keys(out.alerts)).toEqual(["f1"]);
+        expect(logger.warn).toHaveBeenCalledTimes(1);
+        expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("shard failure"));
+      });
+
+      it("still loads tagged alerts when the lookup by id fails", async () => {
+        const { client, logger, service } = setupInvestigation([
+          attachment("security.alerts", { alertIds: ["listed"], tags: [TAG] }, { id: "both" }),
+        ]);
+        client.searchAlertsByIds.mockRejectedValue(new Error("ids down"));
+        client.searchAlertsByTags.mockResolvedValue({ hits: [hit("t1")], total: 1 });
+
+        const out = await service.getInvestigation({ conversationId: "c1" });
+
+        expect(Object.keys(out.alerts)).toEqual(["t1"]);
+        expect(out.attachmentAlertIds).toEqual({ both: ["t1"] });
+        expect(logger.warn).toHaveBeenCalledTimes(1);
+      });
     });
 
     it("throws when the conversation can't be loaded", async () => {
@@ -821,7 +1791,7 @@ describe("AlertZeroService", () => {
         proposal: { ...stored, decision: "approved", status: "executing" },
       });
       expect(sleep).toHaveBeenCalledTimes(1);
-      expect(sleep).toHaveBeenCalledWith(10);
+      expect(sleep).toHaveBeenCalledWith(1_000);
     });
 
     it("uses a caller-supplied actionInput without re-reading the proposal first", async () => {
@@ -865,6 +1835,147 @@ describe("AlertZeroService", () => {
         httpStatus: 409,
       });
       expect(client.getProposal).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      "Proposal [p1] passed its decision deadline",
+      "Proposal [p1] is already being decided: its gate has no unclaimed step waiting",
+      "Proposal [p1] can no longer be decided: its gate workflow was cancelled",
+    ])("passes Kibana's 409 %j through with httpStatus 409", async (message) => {
+      const { client, sleep, service } = setup();
+      client.getProposal.mockResolvedValue(item());
+      client.approveProposal.mockRejectedValue(httpError(409, message));
+
+      const out = await service.approveProposal({ proposalId: "p1" });
+
+      expect(out).toEqual({ ok: false, decisionRecorded: false, error: message, httpStatus: 409 });
+      expect(client.getProposal).toHaveBeenCalledTimes(1);
+      expect(sleep).not.toHaveBeenCalled();
+    });
+
+    it("returns a decision carried by the approve response without polling", async () => {
+      const { client, sleep, service } = setup();
+      const decided = item({ gate: "none", decision: "approved", status: "executing", decisionMode: "manual" });
+      client.approveProposal.mockResolvedValue(decided);
+
+      const out = await service.approveProposal({ proposalId: "p1", actionInput: { endpoint_ids: ["e1"] } });
+
+      expect(out).toEqual({ ok: true, decisionRecorded: true, proposal: decided });
+      expect(client.getProposal).not.toHaveBeenCalled();
+      expect(sleep).not.toHaveBeenCalled();
+    });
+
+    it("still polls when the approve response has no decision or no body", async () => {
+      const { client, service } = setup();
+      client.approveProposal.mockResolvedValueOnce(item({ gate: "none" })).mockResolvedValueOnce(undefined as never);
+      client.getProposal.mockResolvedValue(item({ decision: "approved", status: "succeeded" }));
+
+      for (let i = 0; i < 2; i++) {
+        const out = await service.approveProposal({ proposalId: "p1", actionInput: {} });
+        expect(out).toMatchObject({ ok: true, decisionRecorded: true, proposal: { status: "succeeded" } });
+      }
+      expect(client.getProposal).toHaveBeenCalledTimes(2);
+    });
+
+    describe("read-back window", () => {
+      const pending = item({ gate: "workflow" });
+      const decided = item({ gate: "workflow", decision: "approved", status: "executing" });
+
+      beforeEach(() => {
+        vi.useFakeTimers();
+      });
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      /** Runs a decide call to completion on the fake clock; `ms` is when it returned. */
+      async function timed<T>(call: () => Promise<T>): Promise<{ out: T; ms: number }> {
+        const start = Date.now();
+        const [result] = await Promise.all([
+          call().then((out) => ({ out, ms: Date.now() - start })),
+          vi.advanceTimersByTimeAsync(120_000),
+        ]);
+        return result;
+      }
+
+      /** Kibana records the decision `ms` after the decide route answered. */
+      function recordAfter(client: MockedClient, ms: number): void {
+        const released = Date.now();
+        client.getProposal.mockImplementation(async () => (Date.now() - released >= ms ? decided : pending));
+      }
+
+      it.each([3_200, 6_800, 12_000, 19_000])(
+        "reports a decision Kibana records %i ms after the gate release, as soon as it shows",
+        async (delay) => {
+          const { client, service } = setupWithProductionTiming();
+          client.approveProposal.mockResolvedValue(pending);
+          recordAfter(client, delay);
+
+          const { out, ms } = await timed(() => service.approveProposal({ proposalId: "p1", actionInput: {} }));
+
+          expect(out).toEqual({ ok: true, decisionRecorded: true, proposal: decided });
+          expect(ms).toBeGreaterThanOrEqual(delay);
+          expect(ms).toBeLessThan(delay + 1_000);
+          // Nothing is read once the decision was seen.
+          const reads = client.getProposal.mock.calls.length;
+          await vi.advanceTimersByTimeAsync(60_000);
+          expect(client.getProposal).toHaveBeenCalledTimes(reads);
+        }
+      );
+
+      it("gives a declined proposal the same window", async () => {
+        const { client, service } = setupWithProductionTiming();
+        const dismissed = item({ decision: "dismissed", status: "no_action", dismissReason: "duplicate" });
+        client.dismissProposal.mockResolvedValue(pending);
+        const released = Date.now();
+        client.getProposal.mockImplementation(async () => (Date.now() - released >= 6_800 ? dismissed : pending));
+
+        const { out, ms } = await timed(() => service.dismissProposal({ proposalId: "p1", dismissReason: "duplicate" }));
+
+        expect(out).toEqual({ ok: true, decisionRecorded: true, proposal: dismissed });
+        expect(ms).toBeLessThan(7_800);
+      });
+
+      it("reports 'not recorded yet' only after about 20 s without a decision", async () => {
+        const { client, service } = setupWithProductionTiming();
+        client.approveProposal.mockResolvedValue(pending);
+        client.getProposal.mockResolvedValue(pending);
+
+        const { out, ms } = await timed(() => service.approveProposal({ proposalId: "p1", actionInput: {} }));
+
+        expect(out).toEqual({ ok: true, decisionRecorded: false, proposal: pending });
+        expect(ms).toBeGreaterThan(19_000);
+        expect(ms).toBeLessThanOrEqual(20_000);
+      });
+
+      it("doesn't let a slow Kibana stretch the window far past 20 s", async () => {
+        const { client, service } = setupWithProductionTiming();
+        client.approveProposal.mockResolvedValue(pending);
+        client.getProposal.mockImplementation(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 5_000));
+          return pending;
+        });
+
+        const { out, ms } = await timed(() => service.approveProposal({ proposalId: "p1", actionInput: {} }));
+
+        expect(out).toMatchObject({ ok: true, decisionRecorded: false });
+        // At most one read still in flight when the window closes.
+        expect(ms).toBeLessThanOrEqual(25_000);
+      });
+
+      it("keeps reading through failed reads", async () => {
+        const { client, service } = setupWithProductionTiming();
+        client.approveProposal.mockResolvedValue(pending);
+        const released = Date.now();
+        client.getProposal.mockImplementation(async () => {
+          if (Date.now() - released < 6_800) throw httpError(503, "Kibana server is not ready yet.");
+          return decided;
+        });
+
+        const { out } = await timed(() => service.approveProposal({ proposalId: "p1", actionInput: {} }));
+
+        expect(out).toEqual({ ok: true, decisionRecorded: true, proposal: decided });
+      });
     });
 
     it("maps a failed pre-read of the stored actionInput", async () => {
@@ -938,6 +2049,29 @@ describe("AlertZeroService", () => {
       const out = await service.dismissProposal({ proposalId: "p1", dismissReason: "duplicate" });
 
       expect(out).toEqual({ ok: false, decisionRecorded: false, error: "is unauthorized for user", httpStatus: 403 });
+    });
+
+    it("passes Kibana's 409 through with httpStatus 409 and does not poll", async () => {
+      const { client, service } = setup();
+      const message = "Proposal [p1] is already being decided: its gate has no unclaimed step waiting";
+      client.dismissProposal.mockRejectedValue(httpError(409, message));
+
+      const out = await service.dismissProposal({ proposalId: "p1", dismissReason: "duplicate" });
+
+      expect(out).toEqual({ ok: false, decisionRecorded: false, error: message, httpStatus: 409 });
+      expect(client.getProposal).not.toHaveBeenCalled();
+    });
+
+    it("returns a decision carried by the dismiss response without polling", async () => {
+      const { client, sleep, service } = setup();
+      const decided = item({ gate: "none", decision: "dismissed", status: "no_action", dismissReason: "duplicate" });
+      client.dismissProposal.mockResolvedValue(decided);
+
+      const out = await service.dismissProposal({ proposalId: "p1", dismissReason: "duplicate" });
+
+      expect(out).toEqual({ ok: true, decisionRecorded: true, proposal: decided });
+      expect(client.getProposal).not.toHaveBeenCalled();
+      expect(sleep).not.toHaveBeenCalled();
     });
   });
 });

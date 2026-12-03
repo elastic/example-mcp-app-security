@@ -8,16 +8,23 @@
 import React, { useMemo, useState } from "react";
 import classNames from "classnames";
 import { EmptyState, ErrorBoundary, LoadingState } from "../../../../shared/components";
-import type { AlertZeroInvestigation, ConversationEvent, RoundStep } from "../../../../shared/alert-zero-types";
+import {
+  normalizeAssignees,
+  type AlertZeroInvestigation,
+  type ConversationEvent,
+  type RoundStep,
+} from "../../../../shared/alert-zero-types";
 import { useDetailContext } from "./DetailContext";
 import { PROPOSAL_ATTACHMENT_TYPE, attachmentTypeLabel, proposalIdOfAttachment } from "./attachments";
 import {
   asArray,
   asString,
+  asStringArray,
   formatTime,
   humanize,
   isRecord,
   isWorkerActor,
+  ownValue,
   parseTime,
   sentenceCase,
   severityTone,
@@ -39,7 +46,7 @@ import {
 } from "./primitives";
 import { ProposalRef } from "./ProposalRow";
 import { AttachmentChip, AttachmentRefs, MessageContent, RoundView, StepView, usageSummary } from "./RoundView";
-import type { TimelineItem } from "./timeline";
+import { eventLabel, eventMessageText, summarizeEvent, type TimelineItem } from "./timeline";
 
 export interface AgentActivityTabProps {
   readonly investigation?: AlertZeroInvestigation;
@@ -55,8 +62,11 @@ function InvestigationCard({ investigation }: { readonly investigation: AlertZer
   const c = investigation.conversation;
   const m = c.metadata ?? {};
   const resolved = new Map(investigation.assignees.map((a) => [a.uid, a]));
-  const assigneeUids = m.assignees ?? investigation.assignees.map((a) => a.uid);
-  const runs = m.workflow_execution_ids ?? [];
+  const assigneeUids =
+    m.assignees === undefined ? investigation.assignees.map((a) => a.uid) : normalizeAssignees(m.assignees);
+  // A text-array field like `assignees`, so tolerate a single value arriving as a bare string.
+  const rawRuns: unknown = m.workflow_execution_ids;
+  const runs = typeof rawRuns === "string" ? [rawRuns] : asStringArray(rawRuns);
   const status = asString(m.status);
   return (
     <section className="azd-inv-card" aria-label="Investigation">
@@ -131,27 +141,37 @@ function actorName(actor: ConversationEvent["actor"]): string {
   return asString(actor?.username) ?? asString(actor?.name) ?? asString(actor?.id) ?? "Unknown";
 }
 
-function UserMessage({ event }: { readonly event: ConversationEvent }) {
+/** A `user_message`, or an `agent_message` (something the agent posted outside a chat round). */
+function MessageEvent({ event }: { readonly event: ConversationEvent }) {
   const [rawBtn, raw] = useRaw(event);
   const data = isRecord(event.data) ? event.data : {};
-  const worker = isWorkerActor(event.actor);
+  const fromAgent = event.type === "agent_message";
+  const worker = !fromAgent && isWorkerActor(event.actor);
+  const bot = fromAgent || worker;
   const name = actorName(event.actor);
+  const found = fromAgent ? eventMessageText(data) : undefined;
+  const text = fromAgent ? found?.text : asString(data.message);
+  const textKey = fromAgent ? found?.key : "message";
   return (
-    <div className={classNames("azd-msg", worker ? "azd-msg--bot" : "azd-msg--user")}>
-      <Avatar name={name} bot={worker} />
+    <div className={classNames("azd-msg", bot ? "azd-msg--bot" : "azd-msg--user")}>
+      <Avatar name={name} bot={bot} />
       <div className="azd-msg-main">
         <div className="azd-msg-head">
-          <strong>{worker ? "Worker" : name}</strong>
-          {worker && <span className="azd-muted">{name}</span>}
+          <strong>{fromAgent ? "Agent" : worker ? "Worker" : name}</strong>
+          {bot && event.actor && <span className="azd-muted">{name}</span>}
           <TimeLabel iso={event.created_at} />
           {rawBtn}
         </div>
         <div className="azd-msg-bubble">
-          <MessageContent text={asString(data.message)} />
+          <MessageContent text={text} />
         </div>
         <AttachmentRefs refs={data.attachment_refs} />
         <AttachmentRefs refs={data.attachments} />
-        <ExtraKeys obj={data} known={["message", "attachment_refs", "attachments"]} title="Other message fields" />
+        <ExtraKeys
+          obj={data}
+          known={[...(textKey ? [textKey] : []), "attachment_refs", "attachments"]}
+          title="Other message fields"
+        />
         {raw}
       </div>
     </div>
@@ -162,6 +182,7 @@ const ATTACHMENT_VERB: Record<string, string> = {
   attachment_added: "Added",
   attachment_updated: "Updated",
   attachment_deleted: "Removed",
+  attachment_restored: "Restored",
 };
 
 function AttachmentEvent({ event }: { readonly event: ConversationEvent }) {
@@ -272,26 +293,32 @@ function ExecutionEvent({ event }: { readonly event: ConversationEvent }) {
   );
 }
 
+/**
+ * Any event without a dedicated renderer: a readable label, a one-line summary
+ * when the data shape is known, and every remaining `data` key as a tree.
+ */
 function GenericEvent({ event }: { readonly event: ConversationEvent }) {
   const [rawBtn, raw] = useRaw(event);
   const data = isRecord(event.data) ? event.data : {};
-  const text = asString(data.message) ?? asString(data.response) ?? asString(data.text);
+  const summary = summarizeEvent(event);
+  const text =
+    summary.text === undefined ? asString(data.message) ?? asString(data.response) ?? asString(data.text) : undefined;
+  const rest = Object.entries(data).filter(([k, v]) => !summary.used.includes(k) && (text === undefined || v !== text));
   return (
-    <div className="azd-sys">
+    <div className={classNames("azd-sys", `azd-sys--${summary.tone}`)}>
       <span className="azd-sys-icon">
         <DotIcon />
       </span>
       <div className="azd-sys-main">
         <div className="azd-sys-head">
-          <span>{humanize(event.type || "event")}</span>
+          <span>{eventLabel(event.type)}</span>
           {event.actor && <span className="azd-muted azd-small">by {actorName(event.actor)}</span>}
           <TimeLabel iso={event.created_at} />
           {rawBtn}
         </div>
+        {summary.text && <div className="azd-pre">{summary.text}</div>}
         {text && <Markdown text={text} />}
-        {Object.keys(data).length > 0 && (
-          <ValueTree value={Object.fromEntries(Object.entries(data).filter(([, v]) => v !== text))} openDepth={1} />
-        )}
+        {rest.length > 0 && <ValueTree value={Object.fromEntries(rest)} openDepth={1} />}
         {raw}
       </div>
     </div>
@@ -299,9 +326,14 @@ function GenericEvent({ event }: { readonly event: ConversationEvent }) {
 }
 
 function EventView({ event }: { readonly event: ConversationEvent }) {
-  if (event.type === "user_message") return <UserMessage event={event} />;
-  if (event.type in ATTACHMENT_VERB) return <AttachmentEvent event={event} />;
-  if (event.type.startsWith("execution_")) return <ExecutionEvent event={event} />;
+  const type = typeof event.type === "string" ? event.type : "";
+  if (type === "user_message") return <MessageEvent event={event} />;
+  // An agent message this view can't read the text of stays a generic event, so its data still shows.
+  if (type === "agent_message" && isRecord(event.data) && eventMessageText(event.data)) {
+    return <MessageEvent event={event} />;
+  }
+  if (ownValue(ATTACHMENT_VERB, type) !== undefined) return <AttachmentEvent event={event} />;
+  if (type.startsWith("execution_")) return <ExecutionEvent event={event} />;
   return <GenericEvent event={event} />;
 }
 

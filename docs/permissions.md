@@ -162,6 +162,34 @@ The built-ins eliminate the need to specify per-feature privileges like `feature
 
 ---
 
+## Alert Zero
+
+The Alert Zero tools review **proposals**: actions that Alert Zero's AI SOC Workers propose and a person approves or declines. They need more than the roles above.
+
+**Prerequisites**
+
+- An **Enterprise** license.
+- The Advanced Setting `securitySolution:enableAlertZero` turned on in the space (Stack Management → Advanced Settings). It is off by default in every space.
+- A space whose solution view supports Alert Zero. Use the **Security** solution view. Current Kibana also supports Classic and spaces with no solution view; some builds support only Security.
+- The Alert Zero plugins and Kibana service accounts are on by default. If someone turned off `xpack.alertzero.enabled`, `xpack.proposals.enabled`, `xpack.agenticInvestigations.enabled`, or `xpack.security.serviceAccounts.enabled` in `kibana.yml`, turn it back on. Older builds need the three plugin settings set to `true`.
+
+**Kibana feature privileges** (named as in the Kibana role editor, granted in the space you use)
+
+| Feature | Privilege | Why |
+|---|---|---|
+| AlertZero | Read | See Alert Zero and its proposal queue |
+| Proposed Actions | Read, or All to approve or decline | Read proposals. Approving and declining both need All |
+| Agent Builder | Read | Read the investigation conversation behind a proposal |
+| Agentic Investigations | Read | List the entities (hosts, users) each proposal's investigation affects. AlertZero no longer includes this access, so grant it separately. Without it everything else still works |
+
+The built-in `editor` role grants All on every Kibana feature and `viewer` grants Read, so the Quickstart roles include these. With `viewer` you can read proposals but not approve or decline them. The custom roles in this guide (`mcp_app_full`, `mcp_app_readonly`) do not include them; add them in the role editor.
+
+An approved action runs with the API key's privileges. The role also needs the privileges for the action itself, for example Alerts (All) to close alerts or Rules and Exceptions (All) to change a rule.
+
+The Alert Zero tools take a `spaceId`, so they are not limited to the `default` space. Grant the privileges in each space you use. To find out why Alert Zero is unavailable in a space, ask the assistant "is Alert Zero enabled?" (the `check-alert-zero-status` tool).
+
+---
+
 ## Troubleshooting
 
 ### 401 Unauthorized
@@ -188,6 +216,12 @@ The built-ins eliminate the need to specify per-feature privileges like `feature
 ### Attack Discovery returns 403
 
 - Built-in `editor` covers the AI Assistant, Attack discovery, and Actions/Connectors feature privileges. If you scoped the key narrower than `editor`, restore those grants — Attack Discovery requires **all three** plus Rules and Alerts.
+
+### Alert Zero is unavailable or shows no proposals
+
+- Run the `check-alert-zero-status` tool. It names the cause (license, per-space setting, solution view, missing privilege, disabled plugin) and the fix.
+- If Approve or Decline is refused, check the Proposed Actions privilege. Read is enough to view proposals, but approving and declining both need All. Approving also needs the privileges of the action itself (for example Rules: All to enable a rule).
+- See [Alert Zero](#alert-zero) for the full list of requirements.
 
 ### Sample-data generation returns 403
 
@@ -513,6 +547,17 @@ Use this appendix to build custom roles that enable only specific tools.
 | Check existing data | `monitor` | `read` on `.alerts-security.alerts-<space-id>`, `logs-*` | Security (Read) |
 | Generate sample data | `monitor` | `read`, `write` on `logs-*`, `.alerts-security.alerts-<space-id>` and `.internal.alerts-security.alerts-<space-id>-*` | Security (All), Rules and Exceptions (All), Alerts (All) |
 | Cleanup sample data | `monitor` | `read`, `write` on `logs-*`, `.alerts-security.alerts-<space-id>` and `.internal.alerts-security.alerts-<space-id>-*` | Security (All), Rules and Exceptions (All), Alerts (All) |
+
+### Alert Zero
+
+Also needs the [Alert Zero prerequisites](#alert-zero) (Enterprise license, per-space setting, supported solution view).
+
+| Operation | Cluster | Index privileges | Kibana features |
+|---|---|---|---|
+| Check status | None | None | None. The tool reports which privilege is missing |
+| Review proposals | None | None | AlertZero (Read), Proposed Actions (Read), Agent Builder (Read), Agentic Investigations (Read) |
+| Explain a proposal | None | `read` on `.alerts-security.alerts-<space-id>` (alert evidence) | Same as Review proposals. Security (Read) and Rules and Exceptions (Read) add the current rule state for rule proposals |
+| Approve or decline (buttons in the view) | None | None | Same as Review proposals, with Proposed Actions (All), plus the privileges of the action itself |
 
 ---
 

@@ -1429,6 +1429,11 @@
   color: var(--text-dim);
 }
 
+.azd-tool-intent {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
 .azd-tool-badges {
   display: flex;
   align-items: center;
@@ -1489,7 +1494,9 @@
 
 .azd-step-row > .azd-collapsible,
 .azd-step-row > .azd-kv,
-.azd-step-row > .azd-todos {
+.azd-step-row > .azd-todos,
+.azd-step-row > .azd-msg-bubble,
+.azd-step-row > .azd-quote {
   flex-basis: 100%;
 }
 
@@ -1719,7 +1726,8 @@
 }
 
 .azd-verdict,
-.azd-impact {
+.azd-impact,
+.azd-alerts-att {
   display: flex;
   flex-direction: column;
   gap: 8px;

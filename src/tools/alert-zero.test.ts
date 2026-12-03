@@ -7,6 +7,7 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import fs from "fs";
+import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
 import { buildProposalDigest, registerAlertZeroTools, type ProposalDigest } from "./alert-zero.js";
@@ -38,6 +39,13 @@ const MODEL_TOOLS = [
   "check-alert-zero-status",
 ];
 const APP_TOOLS = Object.values(ALERT_ZERO_APP_TOOLS);
+const DECIDE_TOOLS = ["approve-alert-zero-proposal", "dismiss-alert-zero-proposal"];
+const READ_TOOLS = [
+  ...MODEL_TOOLS,
+  "list-alert-zero-proposals",
+  "get-alert-zero-proposal-detail",
+  "get-alert-zero-investigation",
+];
 
 function makeStatus(overrides: Partial<AlertZeroStatus> = {}): AlertZeroStatus {
   return {
@@ -265,6 +273,85 @@ describe("registerAlertZeroTools", () => {
     it("only lets the view (a human click) approve or dismiss proposals", () => {
       expect(uiMeta("approve-alert-zero-proposal").visibility).toEqual(["app"]);
       expect(uiMeta("dismiss-alert-zero-proposal").visibility).toEqual(["app"]);
+    });
+  });
+
+  describe("annotations", () => {
+    it("marks the six read tools read-only", () => {
+      for (const name of READ_TOOLS) {
+        expect(server.tool(name).config.annotations, name).toEqual({ readOnlyHint: true });
+      }
+    });
+
+    it("marks approve and dismiss destructive", () => {
+      for (const name of DECIDE_TOOLS) {
+        expect(server.tool(name).config.annotations, name).toEqual({ destructiveHint: true });
+      }
+    });
+
+    it("annotates every Alert Zero tool as one or the other", () => {
+      expect([...READ_TOOLS, ...DECIDE_TOOLS].sort()).toEqual([...server.tools.keys()].sort());
+    });
+  });
+
+  describe("descriptions", () => {
+    it("check-alert-zero-status names the unsupported solution view cause", () => {
+      expect(server.tool("check-alert-zero-status").config.description).toMatch(/unsupported solution view/);
+    });
+
+    it("check-alert-zero-status names a wrong Kibana URL as a cause", () => {
+      expect(server.tool("check-alert-zero-status").config.description).toMatch(/Kibana unreachable or its URL wrong/);
+    });
+
+    it("never point the model at a tool it can't call", () => {
+      for (const name of MODEL_TOOLS) {
+        const description = server.tool(name).config.description ?? "";
+        for (const hidden of APP_TOOLS) {
+          expect(description, `${name} mentions ${hidden}`).not.toContain(hidden);
+        }
+      }
+    });
+  });
+
+  describe("spaceId", () => {
+    function parseInput(name: string, input: Record<string, unknown>) {
+      return z.object(server.tool(name).config.inputSchema as z.ZodRawShape).safeParse(input);
+    }
+
+    const REQUIRED_INPUT: Record<string, Record<string, unknown>> = {
+      "get-alert-zero-proposal": { proposalId: "p-1" },
+      "get-alert-zero-proposal-detail": { proposalId: "p-1" },
+      "get-alert-zero-investigation": { conversationId: "conv-1" },
+      "approve-alert-zero-proposal": { proposalId: "p-1" },
+      "dismiss-alert-zero-proposal": { proposalId: "p-1", dismissReason: "duplicate" },
+    };
+
+    function requiredInput(name: string): Record<string, unknown> {
+      return REQUIRED_INPUT[name] ?? {};
+    }
+
+    it.each(["..", ".", "a/b", "../default", "a b", "Security", "a%2Fb", "a?b", ""])(
+      "rejects %j on every tool before it can reach a URL path",
+      (spaceId) => {
+        for (const name of server.tools.keys()) {
+          const result = parseInput(name, { ...requiredInput(name), spaceId });
+          expect(result.success, `${name} accepted spaceId ${JSON.stringify(spaceId)}`).toBe(false);
+          expect(result.error?.issues[0].path).toEqual(["spaceId"]);
+        }
+      }
+    );
+
+    it("explains what a valid space id looks like", () => {
+      const result = parseInput("check-alert-zero-status", { spaceId: "My Space" });
+
+      expect(result.error?.issues[0].message).toMatch(/lowercase letters, digits, underscores and hyphens/);
+    });
+
+    it.each(["default", "sec-ops_2", "0", undefined])("accepts %j on every tool", (spaceId) => {
+      for (const name of server.tools.keys()) {
+        const result = parseInput(name, { ...requiredInput(name), ...(spaceId === undefined ? {} : { spaceId }) });
+        expect(result.success, `${name} rejected spaceId ${JSON.stringify(spaceId)}`).toBe(true);
+      }
     });
   });
 
@@ -538,6 +625,67 @@ describe("buildProposalDigest", () => {
       assignees: investigation.assignees,
       alerts: investigation.alerts,
     });
+  });
+
+  it("includes the alerts an attachment references by tag, and which attachment they belong to", () => {
+    const investigation: AlertZeroInvestigation = {
+      ...makeInvestigation(),
+      alerts: {
+        "alert-1": { id: "alert-1", ruleName: "Ransomware", severity: "high" },
+        "tagged-1": { id: "tagged-1", ruleName: "Lateral movement", host: "host-2" },
+      },
+      attachmentAlertIds: { "att-tags": ["tagged-1"] },
+      attachmentAlertTotals: { "att-tags": 1 },
+    };
+
+    const digest = buildProposalDigest(makeDetail(), investigation).investigation;
+
+    expect(digest?.alerts).toEqual(investigation.alerts);
+    expect(digest?.attachmentAlertIds).toEqual({ "att-tags": ["tagged-1"] });
+    expect(digest?.attachmentAlertTotals).toEqual({ "att-tags": 1 });
+    expect(digest).not.toHaveProperty("alertsTruncated");
+    expect(digest).not.toHaveProperty("alertsNote");
+  });
+
+  it("says how many of each tag's alerts are loaded when more matched than were loaded", () => {
+    const digest = buildProposalDigest(makeDetail(), {
+      ...makeInvestigation(),
+      alerts: {
+        "alert-1": { id: "alert-1" },
+        "tagged-1": { id: "tagged-1" },
+        "tagged-2": { id: "tagged-2" },
+      },
+      attachmentAlertIds: { "att-partial": ["tagged-1", "tagged-2"], "att-none": [], "att-complete": ["tagged-1"] },
+      attachmentAlertTotals: { "att-partial": 412, "att-none": 37, "att-complete": 1 },
+      alertsTruncated: true,
+    }).investigation;
+
+    expect(digest?.alertsTruncated).toBe(true);
+    expect(digest?.attachmentAlertTotals).toEqual({ "att-partial": 412, "att-none": 37, "att-complete": 1 });
+    expect(digest?.alertsNote).toBe(
+      "`alerts` holds 3 alerts, not every alert linked to this investigation: of the alerts referenced by tag, " +
+        "the most recent 2 of 412 for attachment att-partial, 0 of 37 for attachment att-none are loaded. " +
+        "Counts and conclusions drawn from `alerts` are partial."
+    );
+  });
+
+  it("says the list is partial without inventing counts when no tag total explains it", () => {
+    const digest = buildProposalDigest(makeDetail(), { ...makeInvestigation(), alertsTruncated: true }).investigation;
+
+    expect(digest?.alertsTruncated).toBe(true);
+    expect(digest?.alertsNote).toBe(
+      "`alerts` holds 1 alert, not every alert linked to this investigation. " +
+        "Counts and conclusions drawn from `alerts` are partial."
+    );
+  });
+
+  it("omits the tag fields for an investigation without tag-referenced alerts", () => {
+    const digest = buildProposalDigest(makeDetail(), makeInvestigation()).investigation;
+
+    expect(digest).not.toHaveProperty("attachmentAlertIds");
+    expect(digest).not.toHaveProperty("attachmentAlertTotals");
+    expect(digest).not.toHaveProperty("alertsTruncated");
+    expect(digest).not.toHaveProperty("alertsNote");
   });
 
   it("truncates long narration but keeps who said it and when", () => {

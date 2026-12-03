@@ -12,9 +12,10 @@ import {
   type DismissReason,
   type ProposalWithMetadata,
 } from "../../../../shared/alert-zero-types";
+import { Collapsible } from "../detail/primitives";
 import { DecisionDialog, InlineError, RationaleField, Spinner } from "./DecisionDialog";
 import type { DialogError } from "./ApproveDialog";
-import { RATIONALE_MAX, validateDecline } from "./decision";
+import { DEFAULT_DISMISS_REASON, RATIONALE_MAX, isDeclineReasonOptional, validateDecline } from "./decision";
 
 export interface DeclineDialogProps {
   readonly proposal: ProposalWithMetadata;
@@ -24,11 +25,36 @@ export interface DeclineDialogProps {
   readonly onConfirm: (reason: DismissReason, rationale: string) => void;
 }
 
+export const REASON_NOT_NEEDED_NOTE = "You can decline this proposal without giving a reason.";
+
 export function DeclineDialog({ proposal, submitting, error, onCancel, onConfirm }: DeclineDialogProps) {
-  const [reason, setReason] = useState<DismissReason>("no_reason");
+  const [reason, setReason] = useState<DismissReason>(DEFAULT_DISMISS_REASON);
   const [rationale, setRationale] = useState("");
   const validation = validateDecline(reason, rationale);
   const required = reason === "other";
+  const reasonOptional = isDeclineReasonOptional(proposal);
+
+  const reasons = (
+    <fieldset className="azdec-fieldset" disabled={submitting}>
+      <legend className="azdec-legend">
+        Reason
+        {reasonOptional && <span className="azdec-label-hint"> (optional)</span>}
+      </legend>
+      {DISMISS_REASONS.map((r) => (
+        <label key={r} className="azdec-radio">
+          <input
+            type="radio"
+            name="azdec-dismiss-reason"
+            value={r}
+            checked={reason === r}
+            data-autofocus={(!reasonOptional && reason === r) || undefined}
+            onChange={() => setReason(r)}
+          />
+          <span>{DISMISS_REASON_LABELS[r]}</span>
+        </label>
+      ))}
+    </fieldset>
+  );
 
   return (
     <DecisionDialog
@@ -53,22 +79,14 @@ export function DeclineDialog({ proposal, submitting, error, onCancel, onConfirm
         </>
       }
     >
-      <fieldset className="azdec-fieldset" disabled={submitting}>
-        <legend className="azdec-legend">Reason</legend>
-        {DISMISS_REASONS.map((r) => (
-          <label key={r} className="azdec-radio">
-            <input
-              type="radio"
-              name="azdec-dismiss-reason"
-              value={r}
-              checked={reason === r}
-              data-autofocus={reason === r || undefined}
-              onChange={() => setReason(r)}
-            />
-            <span>{DISMISS_REASON_LABELS[r]}</span>
-          </label>
-        ))}
-      </fieldset>
+      {reasonOptional ? (
+        <>
+          <p className="azdec-note azdec-note--block">{REASON_NOT_NEEDED_NOTE}</p>
+          <Collapsible title="Add a reason (optional)">{reasons}</Collapsible>
+        </>
+      ) : (
+        reasons
+      )}
 
       <RationaleField
         label="Rationale"
@@ -79,6 +97,7 @@ export function DeclineDialog({ proposal, submitting, error, onCancel, onConfirm
         required={required}
         error={validation}
         disabled={submitting}
+        autoFocus={reasonOptional}
         max={RATIONALE_MAX}
       />
 

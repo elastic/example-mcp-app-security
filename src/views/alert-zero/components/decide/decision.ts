@@ -25,7 +25,12 @@ export const APPLY_POLL_MAX_ATTEMPTS = 60;
 export const NO_PRIVILEGE_REASON =
   "Your API key can't approve or decline proposals — it needs the Proposed Actions: All privilege.";
 export const PAST_DEADLINE_REASON = "Past deadline — Alert Zero will expire this proposal.";
+export const DECISION_IN_PROGRESS_REASON =
+  "Decision in progress — this proposal was already approved and the decision is being recorded. Reload to see the result.";
+export const APPROVAL_LIFTED_MESSAGE = "The approval didn't go through, so this proposal can be decided again.";
 export const CONFLICT_MESSAGE = "This proposal changed or was already decided. Refreshing…";
+/** Appended to Kibana's own 409 message, since the proposal is reloaded right after. */
+export const CONFLICT_REFRESH_SUFFIX = "Refreshing the proposal…";
 export const FORBIDDEN_MESSAGE =
   "You don't have permission to decide on this proposal. Your API key needs the Proposed Actions: All privilege.";
 export const GENERIC_DECISION_ERROR = "Couldn't record the decision. Try again.";
@@ -35,7 +40,8 @@ export const RATIONALE_TOO_LONG = `Rationale must be ${RATIONALE_MAX.toLocaleStr
 type StatusAndDecision = Pick<Proposal, "status" | "decision">;
 
 export type DecisionAvailability =
-  | { readonly kind: "decide"; readonly disabledReason?: string }
+  /** `inFlight`: a gateless proposal's approval is being recorded, so the buttons stay disabled. */
+  | { readonly kind: "decide"; readonly disabledReason?: string; readonly inFlight?: boolean }
   | { readonly kind: "applying" }
   | { readonly kind: "none" };
 
@@ -58,6 +64,54 @@ export function hasAutomatedAction(p: Pick<Proposal, "actionWorkflowId">): boole
   return Boolean(p.actionWorkflowId);
 }
 
+/**
+ * A gateless proposal someone approved whose decision is not written yet
+ * (Kibana's `isBeingDecided`). Gated proposals are left out on purpose: a gate
+ * keeps its `gateReleasedAt` mark across a re-park, so there the mark does not
+ * mean a decision is on its way and Kibana still accepts one.
+ */
+export function isDecisionInFlight(p: Pick<Proposal, "gate" | "status" | "gateReleasedAt" | "decision">): boolean {
+  return p.gate === "none" && p.status === "pending" && p.gateReleasedAt !== undefined && !p.decision;
+}
+
+/**
+ * A gated proposal that carries `gateReleasedAt` but no decision: a decision was
+ * submitted and never recorded. It can still be decided, so this is only a note.
+ */
+export function hasUnrecordedSubmission(p: Pick<Proposal, "gate" | "status" | "gateReleasedAt" | "decision">): boolean {
+  return p.status === "pending" && !p.decision && p.gateReleasedAt !== undefined && !isDecisionInFlight(p);
+}
+
+/**
+ * An approval Kibana lifted (`liftedGateReleasedAt`) on a proposal that is
+ * undecided again, so the user can decide it once more.
+ */
+export function isLiftedAndDecidable(
+  p: Pick<Proposal, "gate" | "status" | "gateReleasedAt" | "decision" | "liftedGateReleasedAt">,
+): boolean {
+  return Boolean(p.liftedGateReleasedAt) && isAwaitingDecision(p) && !isDecisionInFlight(p);
+}
+
+/** Manual work for the analyst (`category: todo`): approving records that they did it; nothing runs. */
+export function isTodoProposal(p: Pick<Proposal, "category">): boolean {
+  return p.category === "todo";
+}
+
+export const APPROVE_LABEL = "Approve";
+export const MARK_APPLIED_LABEL = "Mark as applied";
+
+export function approveLabel(p: Pick<Proposal, "category">): string {
+  return isTodoProposal(p) ? MARK_APPLIED_LABEL : APPROVE_LABEL;
+}
+
+/** `skipDiscardReason`: the proposal can be declined without choosing a reason. */
+export function isDeclineReasonOptional(p: Pick<Proposal, "skipDiscardReason">): boolean {
+  return p.skipDiscardReason === true;
+}
+
+/** Sent when the user declines without choosing a reason. */
+export const DEFAULT_DISMISS_REASON: DismissReason = "no_reason";
+
 export function decisionAvailability(
   detail: Pick<AlertZeroProposalDetail, "proposal" | "canDecide">,
   now: number = Date.now(),
@@ -65,6 +119,7 @@ export function decisionAvailability(
   const p = detail.proposal;
   if (isApplying(p)) return { kind: "applying" };
   if (!isAwaitingDecision(p)) return { kind: "none" };
+  if (isDecisionInFlight(p)) return { kind: "decide", disabledReason: DECISION_IN_PROGRESS_REASON, inFlight: true };
   if (isPastDeadline(p.expiresAt, now)) return { kind: "decide", disabledReason: PAST_DEADLINE_REASON };
   if (!detail.canDecide) return { kind: "decide", disabledReason: NO_PRIVILEGE_REASON };
   return { kind: "decide" };
@@ -114,23 +169,33 @@ export type DecisionOutcome =
   | { readonly type: "conflict"; readonly message: string }
   | { readonly type: "error"; readonly message: string; readonly detail?: string };
 
+/** Kibana's own 409 message (why the decision was refused) when it sent one, else a generic line. */
+export function conflictMessage(error: string | undefined): string {
+  const detail = error?.trim();
+  if (!detail) return CONFLICT_MESSAGE;
+  return `${/[.!?…]$/.test(detail) ? detail : `${detail}.`} ${CONFLICT_REFRESH_SUFFIX}`;
+}
+
 export function interpretDecisionResult(
   kind: DecisionKind,
   result: AlertZeroDecisionResult,
-  proposal: Pick<Proposal, "actionWorkflowId">,
+  proposal: Pick<Proposal, "actionWorkflowId" | "category">,
 ): DecisionOutcome {
   if (result.ok) {
     if (!result.decisionRecorded) {
       return { type: "submitted", message: "Decision submitted — Alert Zero is still recording it" };
     }
     if (kind === "dismiss") return { type: "recorded", message: "Declined", tone: "success", watch: false };
-    if (!hasAutomatedAction(proposal)) return { type: "recorded", message: "Approved", tone: "success", watch: false };
+    if (!hasAutomatedAction(proposal)) {
+      const message = isTodoProposal(proposal) ? "Marked as applied" : "Approved";
+      return { type: "recorded", message, tone: "success", watch: false };
+    }
     if (result.proposal && isSettled(result.proposal)) {
       return { type: "recorded", ...settledToast(result.proposal), watch: false };
     }
     return { type: "recorded", message: "Approved — Alert Zero is applying the action", tone: "success", watch: true };
   }
-  if (result.httpStatus === 409) return { type: "conflict", message: CONFLICT_MESSAGE };
+  if (result.httpStatus === 409) return { type: "conflict", message: conflictMessage(result.error) };
   if (result.httpStatus === 403) return { type: "error", message: FORBIDDEN_MESSAGE, detail: result.error };
   return { type: "error", message: result.error || GENERIC_DECISION_ERROR };
 }

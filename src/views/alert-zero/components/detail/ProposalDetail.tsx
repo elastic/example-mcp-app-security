@@ -161,6 +161,7 @@ export function ProposalDetail({
                 ...target,
                 conversationTitle: current.conversationTitle,
                 conversationAgentId: current.conversationAgentId,
+                conversationStatus: current.conversationStatus,
                 conversationAssignees: current.conversationAssignees ?? [],
               }
             : target,
@@ -183,6 +184,9 @@ export function ProposalDetail({
       proposalsById,
       attachmentsById,
       alerts: investigation?.alerts ?? {},
+      attachmentAlertIds: investigation?.attachmentAlertIds ?? {},
+      attachmentAlertTotals: investigation?.attachmentAlertTotals ?? {},
+      alertsTruncated: investigation?.alertsTruncated === true,
       selectProposal,
       jumpToAttachment,
     }),
@@ -198,6 +202,8 @@ export function ProposalDetail({
   const confidence = p?.confidence ?? card.confidence;
   const expiresAt = p?.expiresAt ?? card.expiresAt;
   const investigationTitle = p?.conversationTitle ?? card.investigationTitle ?? investigation?.conversation.title;
+  const investigationClosed =
+    (p?.conversationStatus ?? card.investigationStatus ?? investigation?.conversation.metadata?.status) === "closed";
   const awaiting = isAwaitingDecision({ status, decision });
   const deadline = expiresAt ? (awaiting ? deadlineLabel(expiresAt) : `Deadline ${formatDateTime(expiresAt)}`) : undefined;
   const revision = p?.revision ?? card.revision;
@@ -271,9 +277,25 @@ export function ProposalDetail({
               )}
             </div>
           )}
-          {investigationTitle && (
+          {(investigationTitle || investigationClosed) && (
             <div className="azd-header-inv">
-              <span className="azd-muted">Investigation</span> <span className="azd-header-inv-title">{investigationTitle}</span>
+              <span className="azd-muted">Investigation</span>{" "}
+              {investigationTitle && <span className="azd-header-inv-title">{investigationTitle}</span>}
+              {investigationClosed && (
+                <>
+                  {" "}
+                  <Badge
+                    tone={awaiting ? "warning" : "default"}
+                    title={
+                      awaiting
+                        ? "This investigation was closed while the proposal is still awaiting a decision."
+                        : "This investigation was closed."
+                    }
+                  >
+                    Closed
+                  </Badge>
+                </>
+              )}
             </div>
           )}
         </header>

@@ -41,8 +41,13 @@ const ROUND_RESPONSE_MAX = 3000;
 const TOOL_PARAMS_MAX = 500;
 const OTHER_EVENT_DATA_MAX = 500;
 
+/** The space id becomes a URL path segment (`/s/<space>`), so only Kibana's own space id alphabet is accepted. */
 const spaceIdSchema = z
   .string()
+  .regex(
+    /^[a-z0-9_-]+$/,
+    "spaceId must be a Kibana space id: lowercase letters, digits, underscores and hyphens only (the id from the space's URL, /s/<id>, not its display name)",
+  )
   .optional()
   .describe("Kibana space id; defaults to the default space");
 
@@ -116,7 +121,15 @@ export interface InvestigationDigest {
     reasoningCount: number;
     otherStepCounts: Record<string, number>;
   }[];
+  /** Alert id → summary, for alerts the attachments list by id and alerts they reference by workflow tag. */
   readonly alerts: Record<string, EnrichedAlert>;
+  /** Attachment id → ids (keys of `alerts`) of the alerts it references by workflow tag. */
+  readonly attachmentAlertIds?: Record<string, readonly string[]>;
+  /** Attachment id → how many alerts its tags match in total; more than its `attachmentAlertIds` when only some were loaded. */
+  readonly attachmentAlertTotals?: Record<string, number>;
+  readonly alertsTruncated?: true;
+  /** Present with `alertsTruncated`: how many alerts are loaded, and "N of M" per partially loaded attachment. */
+  readonly alertsNote?: string;
   readonly summarized: string;
 }
 
@@ -154,8 +167,32 @@ function summarizeRevision(p: ProposalWithMetadata): ProposalRevisionSummary {
   };
 }
 
+/**
+ * What `alertsTruncated` means for this investigation: how many alerts are
+ * loaded and, for each attachment whose tags match more than were loaded,
+ * "N of M".
+ */
+function describeTruncatedAlerts(
+  loaded: number,
+  attachmentAlertIds: AlertZeroInvestigation["attachmentAlertIds"],
+  attachmentAlertTotals: AlertZeroInvestigation["attachmentAlertTotals"],
+): string {
+  const partial = Object.entries(attachmentAlertTotals ?? {})
+    .map(([id, total]) => ({ id, total, loaded: attachmentAlertIds?.[id]?.length ?? 0 }))
+    .filter((a) => a.total > a.loaded)
+    .map((a) => `${a.loaded} of ${a.total} for attachment ${a.id}`);
+  return (
+    `\`alerts\` holds ${loaded} alert${loaded === 1 ? "" : "s"}, not every alert linked to this investigation` +
+    (partial.length > 0
+      ? `: of the alerts referenced by tag, the most recent ${partial.join(", ")} are loaded`
+      : "") +
+    ". Counts and conclusions drawn from `alerts` are partial."
+  );
+}
+
 function digestInvestigation(investigation: AlertZeroInvestigation): InvestigationDigest {
-  const { conversation, assignees, alerts } = investigation;
+  const { conversation, assignees, alerts, attachmentAlertIds, attachmentAlertTotals, alertsTruncated } =
+    investigation;
   const events = conversation.events ?? [];
   return {
     id: conversation.id,
@@ -224,6 +261,14 @@ function digestInvestigation(investigation: AlertZeroInvestigation): Investigati
       };
     }),
     alerts,
+    ...(attachmentAlertIds ? { attachmentAlertIds } : {}),
+    ...(attachmentAlertTotals ? { attachmentAlertTotals } : {}),
+    ...(alertsTruncated
+      ? {
+          alertsTruncated: true as const,
+          alertsNote: describeTruncatedAlerts(Object.keys(alerts).length, attachmentAlertIds, attachmentAlertTotals),
+        }
+      : {}),
     summarized:
       "Reasoning text, tool-call results and long attachment bodies are summarized here (marked where truncated); " +
       "the interactive view and the Agent Builder chat show them in full.",
@@ -270,6 +315,7 @@ export function registerAlertZeroTools(server: McpServer, deps: AlertZeroToolDep
         category: categorySchema,
         spaceId: spaceIdSchema,
       },
+      annotations: { readOnlyHint: true },
       _meta: { ui: { resourceUri: RESOURCE_URI } },
     },
     async ({ scope, category, spaceId }) => {
@@ -290,11 +336,12 @@ export function registerAlertZeroTools(server: McpServer, deps: AlertZeroToolDep
     {
       title: "Get Alert Zero Proposal",
       description:
-        "Get everything about one Alert Zero proposal: the full record (comment, action input, action metadata), its revision history, other proposals on the same investigation, current rule state for rule actions, and a digest of the investigation's agent activity, attachments and alerts. Use when the user asks why Alert Zero proposed something or what a specific proposal would do, or before advising whether to approve or decline it. This tool cannot approve or decline; only the user can, from the review-alert-zero-proposals view.",
+        "Get everything about one Alert Zero proposal: the full record (comment, action input, action metadata), its revision history, other proposals on the same investigation, current rule state for rule actions, and a digest of the investigation's agent activity, attachments and alerts (those attached by id and those linked to the investigation by alert tag; alertsTruncated marks a partial list). Use when the user asks why Alert Zero proposed something or what a specific proposal would do, or before advising whether to approve or decline it. This tool cannot approve or decline; only the user can, from the review-alert-zero-proposals view.",
       inputSchema: {
         proposalId: z.string().describe("Proposal id"),
         spaceId: spaceIdSchema,
       },
+      annotations: { readOnlyHint: true },
       _meta: { ui: {} },
     },
     async ({ proposalId, spaceId }) => {
@@ -321,8 +368,9 @@ export function registerAlertZeroTools(server: McpServer, deps: AlertZeroToolDep
     {
       title: "Check Alert Zero Status",
       description:
-        "Check whether Alert Zero is enabled and usable in a Kibana space and, if not, exactly why (plugin disabled, disabled in the space, license or serverless tier, missing privileges, dependencies unavailable, unreachable) and how to fix it. Use when the user asks if Alert Zero is enabled or available, or before other Alert Zero tools if unsure.",
+        "Check whether Alert Zero is enabled and usable in a Kibana space and, if not, exactly why (plugin disabled, space not found, space uses an unsupported solution view, disabled in the space, license or serverless tier, missing privileges, dependencies unavailable, API key rejected, Kibana unreachable or its URL wrong) and how to fix it. Use when the user asks if Alert Zero is enabled or available, or before other Alert Zero tools if unsure.",
       inputSchema: { spaceId: spaceIdSchema },
+      annotations: { readOnlyHint: true },
       _meta: { ui: {} },
     },
     async ({ spaceId }) => jsonText(await alertZeroService.getStatus({ spaceId }))
@@ -340,6 +388,7 @@ export function registerAlertZeroTools(server: McpServer, deps: AlertZeroToolDep
         category: categorySchema,
         spaceId: spaceIdSchema,
       },
+      annotations: { readOnlyHint: true },
       _meta: { ui: { visibility: ["app"] } },
     },
     async ({ scope, category, spaceId }) =>
@@ -357,6 +406,7 @@ export function registerAlertZeroTools(server: McpServer, deps: AlertZeroToolDep
         proposalId: z.string(),
         spaceId: spaceIdSchema,
       },
+      annotations: { readOnlyHint: true },
       _meta: { ui: { visibility: ["app"] } },
     },
     async ({ proposalId, spaceId }) =>
@@ -374,6 +424,7 @@ export function registerAlertZeroTools(server: McpServer, deps: AlertZeroToolDep
         conversationId: z.string(),
         spaceId: spaceIdSchema,
       },
+      annotations: { readOnlyHint: true },
       _meta: { ui: { visibility: ["app"] } },
     },
     async ({ conversationId, spaceId }) =>
@@ -394,6 +445,7 @@ export function registerAlertZeroTools(server: McpServer, deps: AlertZeroToolDep
         rationale: rationaleSchema,
         spaceId: spaceIdSchema,
       },
+      annotations: { destructiveHint: true },
       _meta: { ui: { visibility: ["app"] } },
     },
     async ({ proposalId, actionInput, rationale, spaceId }) =>
@@ -413,6 +465,7 @@ export function registerAlertZeroTools(server: McpServer, deps: AlertZeroToolDep
         rationale: rationaleSchema,
         spaceId: spaceIdSchema,
       },
+      annotations: { destructiveHint: true },
       _meta: { ui: { visibility: ["app"] } },
     },
     async ({ proposalId, dismissReason, rationale, spaceId }) =>

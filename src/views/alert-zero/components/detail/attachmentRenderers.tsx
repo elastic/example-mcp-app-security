@@ -10,12 +10,15 @@ import type { ConversationAttachment } from "../../../../shared/alert-zero-types
 import { useDetailContext } from "./DetailContext";
 import {
   PROPOSAL_ATTACHMENT_TYPE,
+  alertsAttachmentRefs,
   formatDiscoveryMarkdown,
   formatDiscoveryTitle,
   iocCategories,
   iocsToCsv,
   proposalIdOfAttachment,
+  taggedAlertsState,
   toReplacementMap,
+  verdictLabel,
 } from "./attachments";
 import {
   asArray,
@@ -24,6 +27,7 @@ import {
   formatDateTime,
   humanize,
   isRecord,
+  ownValue,
   parseTime,
   severityTone,
   userLabel,
@@ -211,29 +215,39 @@ function AttackDiscoveryView({ data }: { readonly data: Data }) {
 }
 
 function verdictTone(verdict: string | undefined) {
-  if (!verdict) return "default" as const;
+  if (!verdict || verdict === "failed") return "default" as const;
   if (/true[_ ]?positive|malicious|confirmed/i.test(verdict)) return "danger" as const;
   if (/false[_ ]?positive|benign/i.test(verdict)) return "success" as const;
   return "warning" as const;
 }
 
+/** `security.attack_discovery.verdict`: `{ verdict, summary_markdown, rationale_markdown? }`. */
 function VerdictView({ data }: { readonly data: Data }) {
   const verdict = asString(data.verdict);
+  const summary = asString(data.summary_markdown);
+  const rationale = asString(data.rationale_markdown);
   return (
     <div className="azd-verdict">
       {verdict && (
         <div className="azd-verdict-head">
-          <Badge tone={verdictTone(verdict)}>{humanize(verdict)}</Badge>
+          <Badge tone={verdictTone(verdict)} title={`verdict: ${verdict}`}>
+            {verdictLabel(verdict)}
+          </Badge>
         </div>
       )}
-      {asString(data.summary_markdown) && <Markdown text={asString(data.summary_markdown)} />}
-      {asString(data.rationale_markdown) && (
+      {summary && <Markdown text={summary} />}
+      {rationale && (
         <div>
           <div className="azd-subhead">Rationale</div>
-          <ClampedMarkdown text={asString(data.rationale_markdown)} threshold={1000} />
+          <ClampedMarkdown text={rationale} threshold={1000} />
         </div>
       )}
-      <ExtraKeys obj={data} known={["verdict", "summary_markdown", "rationale_markdown"]} title="Other fields" />
+      {!verdict && !summary && !rationale && <div className="azd-muted">No verdict recorded in this version.</div>}
+      <ExtraKeys
+        obj={data}
+        known={[...(verdict ? ["verdict"] : []), ...(summary ? ["summary_markdown"] : []), ...(rationale ? ["rationale_markdown"] : [])]}
+        title="Other fields"
+      />
     </div>
   );
 }
@@ -262,12 +276,77 @@ function ImpactView({ data }: { readonly data: Data }) {
   );
 }
 
-function AlertsView({ data }: { readonly data: Data }) {
-  const ids = asStringArray(data.alertIds ?? data.alert_ids);
+/**
+ * `security.alerts` lists its alerts (`alertIds`), references them by workflow
+ * tag (`tags`, resolved by the server into `attachmentAlertIds`), or both.
+ */
+function AlertsView({ data, attachmentId }: { readonly data: Data; readonly attachmentId: string }) {
+  const { attachmentAlertIds, attachmentAlertTotals, alertsTruncated } = useDetailContext();
+  const resolved = ownValue(attachmentAlertIds, attachmentId);
+  const { listedIds, tags, resolvedIds } = alertsAttachmentRefs(data, resolved);
+  const tagged = taggedAlertsState(resolved, ownValue(attachmentAlertTotals, attachmentId));
+  const hasListed = listedIds.length > 0;
+  const tagWord = tags.length === 1 ? "this tag" : "these tags";
+  // Tagged alerts to list: the ones the server loaded, minus those the attachment already lists.
+  const others = resolvedIds ?? [];
   return (
-    <div>
-      <AlertList ids={ids} limit={8} />
-      <ExtraKeys obj={data} known={["alertIds", "alert_ids"]} title="Other fields" />
+    <div className="azd-alerts-att">
+      {hasListed && <AlertList ids={listedIds} limit={8} />}
+      {tags.length > 0 ? (
+        <div className="azd-alerts-att">
+          <div className="azd-chips">
+            <span className="azd-muted">{hasListed ? "Also alerts tagged" : "Alerts tagged"}</span>
+            {tags.map((tag, i) => (
+              <span key={`${tag}-${i}`} className="az-chip" title={tag}>
+                {tag}
+              </span>
+            ))}
+            {tagged.kind === "loaded" && (
+              <span
+                className="azd-count"
+                title={
+                  tagged.total === undefined
+                    ? `${tagged.loaded} loaded`
+                    : `${tagged.loaded} of the ${tagged.total} matching alerts were loaded`
+                }
+              >
+                {tagged.total === undefined ? tagged.loaded : `${tagged.loaded} of ${tagged.total}`}
+              </span>
+            )}
+          </div>
+          {tagged.kind === "not_loaded" && (
+            <div className="azd-muted">The alerts carrying {tagWord} were not loaded.</div>
+          )}
+          {tagged.kind === "empty" && <div className="azd-muted">No alerts carry {tagWord} yet.</div>}
+          {tagged.kind === "none_loaded" && (
+            <div className="azd-muted">
+              {tagged.total === 1 ? "1 alert matches" : `${tagged.total} alerts match`}; none were loaded.
+            </div>
+          )}
+          {tagged.kind === "loaded" &&
+            (others.length > 0 ? (
+              <AlertList ids={others} limit={8} />
+            ) : (
+              <div className="azd-muted">
+                {tagged.total === undefined
+                  ? `The alerts loaded for ${tagWord} are already listed above.`
+                  : `The ${tagged.loaded} loaded for ${tagWord} are already listed above; more match.`}
+              </div>
+            ))}
+          {alertsTruncated && (
+            <div className="azd-muted azd-small">
+              More alerts matched than were loaded, so this list may be incomplete.
+            </div>
+          )}
+        </div>
+      ) : (
+        !hasListed && <AlertList ids={resolvedIds ?? []} limit={8} />
+      )}
+      <ExtraKeys
+        obj={data}
+        known={["alertIds", "alert_ids", ...(tags.length > 0 ? ["tags"] : [])]}
+        title="Other fields"
+      />
     </div>
   );
 }
@@ -514,7 +593,7 @@ export function AttachmentBody({ attachment, data }: { readonly attachment: Conv
       return <ImpactView data={data} />;
     case "security.alerts":
     case "security.alert":
-      return <AlertsView data={data} />;
+      return <AlertsView data={data} attachmentId={attachment.id} />;
     case "security.investigation.timeline":
       return <TimelineView data={data} />;
     case "security.investigation.iocs":

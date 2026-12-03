@@ -39,7 +39,7 @@ import {
   ValueTree,
 } from "./primitives";
 import { ProposalRef } from "./ProposalRow";
-import type { TimelineItem } from "./timeline";
+import { messageStepText, reasoningStepText, stepLabel, type TimelineItem } from "./timeline";
 
 // ─── Attachment references inside messages ───────────────────────────────
 
@@ -239,7 +239,10 @@ function ToolCallCard({ step }: { readonly step: RoundStep }) {
   const results = step.results ?? [];
   const errors = results.filter((r) => r.type === "error").length;
   const params = isRecord(step.params) ? step.params : undefined;
-  const details = Object.entries(step).filter(([k, v]) => !TOOL_CALL_KNOWN.includes(k) && v !== undefined);
+  // The model's own short description of what this call is for.
+  const intent = typeof step.intent === "string" && step.intent.trim() ? step.intent : undefined;
+  const known = intent ? [...TOOL_CALL_KNOWN, "intent"] : TOOL_CALL_KNOWN;
+  const details = Object.entries(step).filter(([k, v]) => !known.includes(k) && v !== undefined);
   return (
     <div className={classNames("azd-tool", { "is-error": errors > 0 })}>
       <div className="azd-tool-head">
@@ -253,6 +256,7 @@ function ToolCallCard({ step }: { readonly step: RoundStep }) {
           </span>
         </span>
       </div>
+      {intent && <div className="azd-tool-intent">{intent}</div>}
       {params && Object.keys(params).length > 0 && (
         <Collapsible title="Parameters" count={Object.keys(params).length}>
           <JsonBlock value={params} label="parameters JSON" />
@@ -287,8 +291,52 @@ function InlineExtras({ entries }: { readonly entries: readonly (readonly [strin
   );
 }
 
+const CONTEXT_PREVIEW_CHARS = 600;
+
+/** Plain text the model was shown (may hold tags and prompt markup, so it is not rendered as markdown). */
+function ContextText({ text }: { readonly text: string }) {
+  const [open, setOpen] = useState(false);
+  const long = text.length > CONTEXT_PREVIEW_CHARS;
+  return (
+    <>
+      <blockquote className="azd-quote">{long && !open ? `${text.slice(0, CONTEXT_PREVIEW_CHARS)}…` : text}</blockquote>
+      {long && (
+        <button type="button" className="azd-link-btn" onClick={() => setOpen((o) => !o)}>
+          {open ? "Show less" : `Show all (${text.length.toLocaleString()} chars)`}
+        </button>
+      )}
+    </>
+  );
+}
+
 function OtherStep({ step }: { readonly step: RoundStep }) {
-  const rest = (known: string[]) => Object.entries(step).filter(([k]) => !known.includes(k));
+  const rest = (known: string[]) => Object.entries(step).filter(([k, v]) => !known.includes(k) && v !== undefined);
+  const said = messageStepText(step);
+  if (said) {
+    // `interim_answer` / `delivered_message`: something the agent told the user mid-run.
+    return (
+      <div className="azd-step-row">
+        <span className="azd-step-label">{stepLabel(step.type)}</span>
+        <div className="azd-msg-bubble">
+          <MessageContent text={said.text} />
+        </div>
+        <InlineExtras entries={rest(["type", ...(said.key ? [said.key] : [])])} />
+      </div>
+    );
+  }
+  if (step.type === "injected_context" && typeof step.text === "string" && step.text.trim()) {
+    const hookId = asString(step.hook_id);
+    return (
+      <div className="azd-step-row">
+        <span className="azd-step-label">{stepLabel(step.type)}</span>
+        <span className="azd-muted">
+          a note placed in front of the model{hookId ? <> by <code className="azd-mono">{hookId}</code></> : null}
+        </span>
+        <ContextText text={step.text} />
+        <InlineExtras entries={rest(["type", "text", ...(hookId ? ["hook_id"] : [])])} />
+      </div>
+    );
+  }
   if (step.type === "relevant_skills") {
     const skills = asArray(step.skills).filter(isRecord);
     return (
@@ -345,7 +393,7 @@ function OtherStep({ step }: { readonly step: RoundStep }) {
   }
   return (
     <div className="azd-step-row">
-      <span className="azd-step-label">{humanize(step.type || "step")}</span>
+      <span className="azd-step-label">{stepLabel(step.type)}</span>
       <ValueTree value={Object.fromEntries(rest(["type"]))} openDepth={1} />
     </div>
   );
@@ -353,11 +401,20 @@ function OtherStep({ step }: { readonly step: RoundStep }) {
 
 type StepGroup = { readonly kind: "thinking"; readonly steps: RoundStep[] } | { readonly kind: "step"; readonly step: RoundStep };
 
+/**
+ * `reasoning` steps, and `model_reasoning` steps whose text can be read, show
+ * as "Thinking". A `model_reasoning` step in a shape this view does not know
+ * falls through to the generic step row instead.
+ */
+function isThinkingStep(step: RoundStep): boolean {
+  return step.type === "reasoning" || reasoningStepText(step) !== undefined;
+}
+
 function groupSteps(steps: readonly RoundStep[]): StepGroup[] {
   const out: StepGroup[] = [];
   for (const step of steps) {
     const last = out[out.length - 1];
-    if (step.type === "reasoning") {
+    if (isThinkingStep(step)) {
       if (last?.kind === "thinking") last.steps.push(step);
       else out.push({ kind: "thinking", steps: [step] });
     } else {
@@ -367,8 +424,19 @@ function groupSteps(steps: readonly RoundStep[]): StepGroup[] {
   return out;
 }
 
+function thinkingText(step: RoundStep): string | undefined {
+  return reasoningStepText(step)?.text ?? asString(step.reasoning);
+}
+
+/** Keys of a `model_reasoning` step beyond its text, so nothing on the new step type is hidden. */
+function thinkingExtras(step: RoundStep): (readonly [string, unknown])[] {
+  if (step.type === "reasoning") return [];
+  const textKey = reasoningStepText(step)?.key;
+  return Object.entries(step).filter(([k, v]) => k !== "type" && k !== textKey && v !== undefined);
+}
+
 function Thinking({ steps }: { readonly steps: readonly RoundStep[] }) {
-  const first = asString(steps[0]?.reasoning) ?? "";
+  const first = thinkingText(steps[0]) ?? "";
   return (
     <Collapsible
       className="azd-thinking"
@@ -380,11 +448,15 @@ function Thinking({ steps }: { readonly steps: readonly RoundStep[] }) {
       count={steps.length > 1 ? steps.length : undefined}
     >
       <ol className="azd-thinking-list">
-        {steps.map((s, i) => (
-          <li key={i}>
-            <Markdown text={asString(s.reasoning)} />
-          </li>
-        ))}
+        {steps.map((s, i) => {
+          const extras = thinkingExtras(s);
+          return (
+            <li key={i}>
+              <Markdown text={thinkingText(s)} />
+              {extras.length > 0 && <KeyValueTree entries={extras} />}
+            </li>
+          );
+        })}
       </ol>
     </Collapsible>
   );
@@ -392,7 +464,7 @@ function Thinking({ steps }: { readonly steps: readonly RoundStep[] }) {
 
 export function StepView({ step }: { readonly step: RoundStep }) {
   if (step.type === "tool_call") return <ToolCallCard step={step} />;
-  if (step.type === "reasoning") return <Thinking steps={[step]} />;
+  if (isThinkingStep(step)) return <Thinking steps={[step]} />;
   return <OtherStep step={step} />;
 }
 

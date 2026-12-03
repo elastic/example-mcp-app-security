@@ -34,6 +34,7 @@ export const FULL_PROPOSAL: ProposalItem = {
     comment: "Contain WIN-ANALYST01 while remediation proceeds",
     endpoint_ids: ["agent-5cdcd6f1d75392d9", "agent-1a05df104769c426"],
   },
+  actionExecutionId: "action-exec-8888",
   status: "failed",
   decision: "approved",
   supersededBy: "prop-next-0003",
@@ -43,15 +44,21 @@ export const FULL_PROPOSAL: ProposalItem = {
   impact: "high",
   confidence: "medium",
   category: "respond",
+  skipDiscardReason: true,
   origin: "alertzero",
   expiresAt: "2099-01-01T12:00:00.000Z",
   decidedBy: { username: "dana", fullName: "Dana Analyst", email: "dana@example.com", profileUid: "u_dana" },
   decidedAt: "2026-10-09T13:00:00.000Z",
+  decisionMode: "auto",
   dismissReason: "false_positive",
   rationale: "Rationale: approved after reviewing the Fleet status",
   executionError: "Endpoint agent offline (agent-1a05df104769c426)",
   previousExecutionError: "Timeout contacting Fleet server",
+  gate: "workflow",
   workflowExecutionId: "wf-exec-7777",
+  gateReleasedAt: "2026-10-09T13:12:00.000Z",
+  resolveExecutionId: "resolve-exec-9999",
+  liftedGateReleasedAt: "2026-10-09T13:05:00.000Z",
   createdAt: "2026-10-09T12:59:49.247Z",
   createdBy: { username: "kibana/Test", fullName: "Worker Service", email: null },
   action: {
@@ -64,6 +71,7 @@ export const FULL_PROPOSAL: ProposalItem = {
   },
   conversationTitle: "Phishing to Emotet/Qbot Infection Chain",
   conversationAgentId: "elastic-ai-agent",
+  conversationStatus: "closed",
   conversationAssignees: ["u_riley"],
   entityIds: ["host:host-win-analyst01", "user:jsmith@host-win-analyst01@local"],
 };
@@ -422,5 +430,178 @@ export function makeInvestigation(): AlertZeroInvestigation {
       alertZero: "http://kibana.test/s/soc-space/app/alertzero?selectedConversationId=conv-1234",
       agentBuilder: "http://kibana.test/s/soc-space/app/agent_builder/conversations/conv-1234",
     },
+  };
+}
+
+export const TRIAGE_TAG = "az:triage_investigation:conv-1234";
+
+const AGENT = { type: "agent", id: "elastic-ai-agent" };
+const RILEY = { type: "user", id: "u_riley", username: "riley" };
+
+/**
+ * `makeInvestigation()` plus the shapes Kibana added later: step and event
+ * types, tool-call intent, alerts referenced by tag, more attachment types, a
+ * single assignee stored as a bare string. The `model_reasoning`,
+ * `interim_answer` and `delivered_message` field names are assumptions (the
+ * Kibana source this was written against does not define those steps).
+ */
+export function makeCurrentInvestigation(): AlertZeroInvestigation {
+  const base = makeInvestigation();
+  const [round] = base.conversation.rounds;
+  return {
+    ...base,
+    conversation: {
+      ...base.conversation,
+      metadata: {
+        ...base.conversation.metadata,
+        status: "closed",
+        assignees: "u_riley",
+        close_reason: "resolved",
+        workflow_execution_ids: "wf-run-single" as unknown as readonly string[],
+      },
+      rounds: [
+        {
+          ...round,
+          steps: [
+            ...(round.steps ?? []),
+            { type: "model_reasoning", reasoning: "Model reasoning: the dropper chain matches Emotet.", signature: "sig-abc" },
+            { type: "model_reasoning", summary_parts: ["unreadable-shape-thought"] },
+            { type: "interim_answer", message: "Interim: the C2 beacon is confirmed." },
+            { type: "delivered_message", message: "Delivered: paging the on-call responder.", channel: "slack-soc" },
+            {
+              type: "injected_context",
+              hook_id: "relevant-skills",
+              text: "<relevant_skills>proposal-management</relevant_skills>",
+              data: { skill_count: 1 },
+            },
+            {
+              type: "tool_call",
+              tool_call_id: "tc-4",
+              tool_id: "platform.core.search",
+              params: { index: "logs-*" },
+              results: [],
+              intent: "Checking which hosts beaconed to the C2 address",
+              invocation: "dynamic",
+            },
+            { type: "brand_new_step", payload: "future-step-payload" },
+          ],
+        },
+      ],
+      events: [
+        ...base.conversation.events,
+        {
+          id: "ev-20",
+          type: "agent_message",
+          created_at: "2026-10-09T14:05:00.000Z",
+          actor: AGENT,
+          data: { message: "Agent posted: containment is ready for review.", channel: "investigation" },
+        },
+        {
+          id: "ev-21",
+          type: "attachment_restored",
+          created_at: "2026-10-09T14:06:00.000Z",
+          actor: RILEY,
+          data: { attachment_id: "note-1", attachment_type: "text", current_version: 1, source: "http_api" },
+        },
+        { id: "ev-22", type: "thread_started", created_at: "2026-10-09T14:07:00.000Z", data: { thread_id: "thread-started-1" } },
+        { id: "ev-23", type: "thread_created", created_at: "2026-10-09T14:08:00.000Z", data: { thread_id: "thread-created-1" } },
+        {
+          id: "ev-24",
+          type: "conversation_created",
+          created_at: "2026-10-09T14:09:00.000Z",
+          data: { agent_id: "elastic-ai-agent", access_mode: "public", template_id: "investigation" },
+        },
+        {
+          id: "ev-25",
+          type: "title_updated",
+          created_at: "2026-10-09T14:10:00.000Z",
+          actor: AGENT,
+          data: { previous_title: "New investigation", title: "Phishing to Emotet/Qbot Infection Chain" },
+        },
+        {
+          id: "ev-26",
+          type: "metadata_updated",
+          created_at: "2026-10-09T14:11:00.000Z",
+          actor: RILEY,
+          data: { changed_fields: ["status", "close_reason"], template_id: "investigation", template_version: 5 },
+        },
+        {
+          id: "ev-27",
+          type: "participants_added",
+          created_at: "2026-10-09T14:12:00.000Z",
+          data: { participants: [{ principal: { type: "user", id: "u_dana" }, role: "participant-editor" }] },
+        },
+        {
+          id: "ev-28",
+          type: "participants_removed",
+          created_at: "2026-10-09T14:13:00.000Z",
+          data: { participants: [{ principal: { type: "user", id: "u_gone" }, role: "participant-viewer" }] },
+        },
+        {
+          id: "ev-29",
+          type: "visibility_updated",
+          created_at: "2026-10-09T14:14:00.000Z",
+          data: { previous_access_mode: "private", access_mode: "public" },
+        },
+        {
+          id: "ev-30",
+          type: "investigation_severity_changed",
+          created_at: "2026-10-09T14:15:00.000Z",
+          actor: RILEY,
+          data: { previous_severity: "high", severity: "critical" },
+        },
+        {
+          id: "ev-31",
+          type: "investigation_run_failed",
+          created_at: "2026-10-09T14:16:00.000Z",
+          data: { execution_id: "exec-failed-1", request: "Re-run the triage", reason: "Connector quota exceeded" },
+        },
+        {
+          id: "ev-32",
+          type: "investigation_run_timed_out",
+          created_at: "2026-10-09T14:17:00.000Z",
+          data: { execution_id: "exec-timeout-1", reason: "No response after 30 minutes" },
+        },
+      ],
+      attachments: [
+        ...base.conversation.attachments,
+        attachment("tagged-alerts", "security.alerts", { tags: [TRIAGE_TAG] }, { description: "Alerts triaged into this investigation" }),
+        attachment("tagged-empty", "security.alerts", { tags: ["az:triage_investigation:conv-empty"] }),
+        attachment("tagged-budget-spent", "security.alerts", { tags: ["az:budget-spent"] }),
+        attachment("tagged-total-only", "security.alerts", { tags: ["az:total-only"] }),
+        attachment("tagged-unresolved", "security.alerts", { tags: ["az:not-resolved"] }),
+        attachment("mixed-alerts", "security.alerts", { alertIds: ["alert-2"], tags: ["az:also-tagged"], attachmentLabel: "mixed-label" }),
+        attachment("hunt-result", "security.hunt_coordinator_result", { outcome: "hunt-finding-text" }, { hidden: true }),
+        attachment("ai-brief", "security.entity_analytics_ai_brief", { brief: "ai-brief-text" }),
+        attachment("discover-1", "discover.session", { title: "discover-session-title" }),
+        attachment("subject-1", "investigation_subject", { type: "alert", id: "subject-alert-id" }),
+        attachment("verdict-failed", "security.attack_discovery.verdict", {
+          verdict: "failed",
+          summary_markdown: "The analysis could not complete.",
+          attempt: 2,
+        }),
+      ],
+    },
+    alerts: {
+      ...base.alerts,
+      "alert-tag-1": { id: "alert-tag-1", ruleName: "Tagged Qbot Beacon", severity: "high", host: "SRV-TAGGED" },
+      "alert-tag-2": { id: "alert-tag-2", ruleName: "Tagged Credential Dump", severity: "critical" },
+    },
+    // `tagged-budget-spent`: alerts match, but the server's alert budget was spent before loading any.
+    // `tagged-unresolved`: in neither map, because the server caps how many tag lookups it does.
+    attachmentAlertIds: {
+      "tagged-alerts": ["alert-tag-1", "alert-tag-2"],
+      "tagged-empty": [],
+      "tagged-budget-spent": [],
+      "mixed-alerts": ["alert-2", "alert-tag-1"],
+    },
+    attachmentAlertTotals: {
+      "tagged-alerts": 5,
+      "tagged-empty": 0,
+      "tagged-budget-spent": 7,
+      "tagged-total-only": 1,
+      "mixed-alerts": 2,
+    },
+    alertsTruncated: true,
   };
 }

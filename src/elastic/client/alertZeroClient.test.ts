@@ -6,8 +6,10 @@
  */
 
 import { describe, it, expect } from "vitest";
+import axios from "axios";
 import { AlertZeroClient } from "./alertZeroClient.js";
 import { KibanaHttpError } from "../kibana-client/kibana-http-error.js";
+import type { AlertZeroCategory } from "../../shared/alert-zero-types.js";
 import {
   createMockEsClient,
   createMockKibanaClient,
@@ -64,17 +66,135 @@ describe("AlertZeroClient", () => {
     expect(caps).toEqual({ alertzero: { show: true } });
   });
 
-  it("spaceExists GETs the spaces API, is false on 404 and rethrows other errors", async () => {
+  it("getSpace GETs the spaces API, is undefined on 404 and rethrows other errors", async () => {
     const { kibanaClient, client } = setup();
+    const space = { id: "my space", name: "My space", solution: "oblt", disabledFeatures: ["alertzero", "siemV5"] };
     kibanaClient.get
-      .mockResolvedValueOnce(dataEnvelope({ id: "sec" }))
+      .mockResolvedValueOnce(dataEnvelope(space))
       .mockRejectedValueOnce(new KibanaHttpError("Kibana [test] 404: {}", 404))
       .mockRejectedValueOnce(new KibanaHttpError("Kibana [test] 500: {}", 500));
 
-    await expect(client.spaceExists("my space")).resolves.toBe(true);
+    await expect(client.getSpace("my space")).resolves.toEqual(space);
     expect(kibanaClient.get).toHaveBeenCalledWith("/api/spaces/space/my%20space", { headers: PUBLIC_HEADERS });
-    await expect(client.spaceExists("nope")).resolves.toBe(false);
-    await expect(client.spaceExists("boom")).rejects.toThrow("500");
+    await expect(client.getSpace("nope")).resolves.toBeUndefined();
+    await expect(client.getSpace("boom")).rejects.toThrow("500");
+  });
+
+  describe("getAlertZeroSetting", () => {
+    it("GETs the space's user-provided settings without a version header", async () => {
+      const { kibanaClient, client } = setup();
+      kibanaClient.get.mockResolvedValue(
+        dataEnvelope({ settings: { "securitySolution:enableAlertZero": { userValue: true } } })
+      );
+
+      await expect(client.getAlertZeroSetting("sec")).resolves.toBe(true);
+      await expect(client.getAlertZeroSetting()).resolves.toBe(true);
+
+      expect(kibanaClient.get).toHaveBeenNthCalledWith(1, "/s/sec/api/kibana/settings");
+      expect(kibanaClient.get).toHaveBeenNthCalledWith(2, "/api/kibana/settings");
+    });
+
+    it.each([
+      ["the key is absent (the setting defaults to off)", { settings: { "theme:darkMode": { userValue: true } } }],
+      ["the value is false", { settings: { "securitySolution:enableAlertZero": { userValue: false } } }],
+      ["the value is not a boolean", { settings: { "securitySolution:enableAlertZero": { userValue: "true" } } }],
+      ["the key has no user value", { settings: { "securitySolution:enableAlertZero": { isOverridden: true } } }],
+    ])("is false when %s", async (_case, body) => {
+      const { kibanaClient, client } = setup();
+      kibanaClient.get.mockResolvedValueOnce(dataEnvelope(body));
+
+      await expect(client.getAlertZeroSetting("sec")).resolves.toBe(false);
+    });
+
+    it("is undefined when the response carries no settings, and rethrows errors", async () => {
+      const { kibanaClient, client } = setup();
+      kibanaClient.get
+        .mockResolvedValueOnce(dataEnvelope({}))
+        .mockResolvedValueOnce(dataEnvelope(undefined))
+        .mockRejectedValueOnce(new KibanaHttpError("Kibana [test] 403: {}", 403));
+
+      await expect(client.getAlertZeroSetting("sec")).resolves.toBeUndefined();
+      await expect(client.getAlertZeroSetting("sec")).resolves.toBeUndefined();
+      await expect(client.getAlertZeroSetting("sec")).rejects.toThrow("403");
+    });
+  });
+
+  describe("listInvestigations", () => {
+    it("GETs the investigations route filtered by id, one full page, with repeated-key serialization", async () => {
+      const { kibanaClient, client } = setup();
+      const body = {
+        results: [{ id: "c1", metadata: { status: "open" }, impact: { entities: [{ id: "host:win-01" }] } }],
+        pagination: { total: 1, page: 1, per_page: 100 },
+      };
+      kibanaClient.get.mockResolvedValueOnce(dataEnvelope(body));
+
+      const out = await client.listInvestigations(["c1", "c2"], "sec");
+
+      expect(kibanaClient.get).toHaveBeenCalledWith("/s/sec/internal/investigations/investigations", {
+        params: { id: ["c1", "c2"], per_page: 100 },
+        paramsSerializer: { indexes: null },
+        headers: V1_HEADERS,
+      });
+      expect(out).toEqual(body);
+    });
+
+    it("sends the ids as repeated `id=` keys, which is the form Kibana's query schema reads", async () => {
+      const { kibanaClient, client } = setup();
+      kibanaClient.get.mockResolvedValueOnce(dataEnvelope({ results: [] }));
+
+      await client.listInvestigations(["c 1", "c2"]);
+
+      const [url, config] = kibanaClient.get.mock.calls[0];
+      const uri = axios.create({ baseURL: "http://kibana:5601" }).getUri({ url, ...config });
+      expect(uri).toBe("http://kibana:5601/internal/investigations/investigations?id=c+1&id=c2&per_page=100");
+    });
+
+    it("doesn't call Kibana with no ids, because the route would then list every investigation", async () => {
+      const { kibanaClient, client } = setup();
+
+      await expect(client.listInvestigations([], "sec")).resolves.toEqual({ results: [] });
+      expect(kibanaClient.get).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("path segments", () => {
+    it("URI-encodes ids placed in the path", async () => {
+      const { kibanaClient, client } = setup();
+      kibanaClient.get.mockResolvedValue(dataEnvelope({}));
+      kibanaClient.post.mockResolvedValue(dataEnvelope({}));
+
+      await client.getProposal("a/b");
+      await client.getConversation("c d", "sec");
+      await client.getConversationAttachments("c/../d");
+      await client.approveProposal("a/b", {});
+      await client.dismissProposal("a?b", { dismissReason: "duplicate" });
+
+      expect(kibanaClient.get.mock.calls.map(([url]) => url)).toEqual([
+        "/internal/proposals/a%2Fb",
+        "/s/sec/api/agent_builder/conversations/c%20d",
+        "/api/agent_builder/conversations/c%2F..%2Fd/attachments",
+      ]);
+      expect(kibanaClient.post.mock.calls.map(([url]) => url)).toEqual([
+        "/internal/proposals/a%2Fb/approve",
+        "/internal/proposals/a%3Fb/dismiss",
+      ]);
+    });
+
+    it.each(["..", ".", ""])("rejects %j as a proposal, conversation, category or space id without calling Kibana", async (bad) => {
+      const { kibanaClient, client } = setup();
+      const page = { size: 10, from: 0 };
+
+      await expect(client.getProposal(bad)).rejects.toThrow("Invalid path segment");
+      await expect(client.approveProposal(bad, {})).rejects.toThrow("Invalid path segment");
+      await expect(client.dismissProposal(bad, { dismissReason: "duplicate" })).rejects.toThrow("Invalid path segment");
+      await expect(client.getConversation(bad)).rejects.toThrow("Invalid path segment");
+      await expect(client.getConversationAttachments(bad)).rejects.toThrow("Invalid path segment");
+      await expect(client.getProposalsByCategory(bad as AlertZeroCategory, page)).rejects.toThrow("Invalid path segment");
+      await expect(client.getSpace(bad)).rejects.toThrow("Invalid path segment");
+
+      expect(kibanaClient.get).not.toHaveBeenCalled();
+      expect(kibanaClient.post).not.toHaveBeenCalled();
+    });
   });
 
   it("getProposalsByCategory GETs the category route with size/from", async () => {
@@ -214,5 +334,39 @@ describe("AlertZeroClient", () => {
       { params: { ignore_unavailable: "true", allow_no_indices: "true" } }
     );
     expect(hits).toEqual([{ _id: "a", _index: "i", _source: {} }]);
+  });
+
+  describe("searchAlertsByTags", () => {
+    it("POSTs a workflow-tags terms query, newest first, with the total tracked", async () => {
+      const { esClient, client } = setup();
+      const hit = { _id: "a", _index: "i", _source: { "host.name": "WIN-01" } };
+      esClient.post.mockResolvedValueOnce(dataEnvelope({ hits: { total: { value: 37, relation: "eq" }, hits: [hit] } }));
+
+      const out = await client.searchAlertsByTags(["az:triage_investigation:c1", "other"], ["host.name"], 25);
+
+      expect(esClient.post).toHaveBeenCalledWith(
+        "/.alerts-security.alerts-*/_search",
+        {
+          size: 25,
+          query: { terms: { "kibana.alert.workflow_tags": ["az:triage_investigation:c1", "other"] } },
+          sort: [{ "@timestamp": { order: "desc", unmapped_type: "date" } }],
+          track_total_hits: true,
+          _source: ["host.name"],
+        },
+        { params: { ignore_unavailable: "true", allow_no_indices: "true" } }
+      );
+      expect(out).toEqual({ hits: [hit], total: 37 });
+    });
+
+    it("reads a numeric total and falls back to the hit count when there is none", async () => {
+      const { esClient, client } = setup();
+      const hits = [{ _id: "a", _index: "i" }, { _id: "b", _index: "i" }];
+      esClient.post
+        .mockResolvedValueOnce(dataEnvelope({ hits: { total: 5, hits } }))
+        .mockResolvedValueOnce(dataEnvelope({ hits: { hits } }));
+
+      await expect(client.searchAlertsByTags(["t"], [], 2)).resolves.toEqual({ hits, total: 5 });
+      await expect(client.searchAlertsByTags(["t"], [], 2)).resolves.toEqual({ hits, total: 2 });
+    });
   });
 });

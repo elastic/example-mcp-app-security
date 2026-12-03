@@ -7,22 +7,42 @@
 
 import React from "react";
 import { describe, it, expect, vi } from "vitest";
-import { render, fireEvent, waitFor, within, screen } from "@testing-library/react";
-import { PROPOSAL_FIELD_KEYS, toProposalCard } from "../../../../shared/alert-zero-types";
+import { cleanup, render, fireEvent, waitFor, within, screen } from "@testing-library/react";
+import {
+  ACTION_WORKFLOW_IDS,
+  PROPOSAL_FIELD_KEYS,
+  toProposalCard,
+  type AlertZeroInvestigation,
+  type AlertZeroProposalDetail,
+} from "../../../../shared/alert-zero-types";
 import type { AlertZeroApi } from "../../api";
 import { ALERT_ZERO_APP_TOOLS } from "../../api";
 import type { ProposalDetailProps } from "../../types";
+import { ActionInputView } from "./ActionInputView";
 import { coverageSections, type ProposalFieldKey } from "./fieldCoverage";
 import { formatDateTime } from "./helpers";
 import { ProposalDetail } from "./ProposalDetail";
-import { FULL_PROPOSAL, SIBLING, makeDetail, makeInvestigation } from "./testFixtures";
+import {
+  FULL_PROPOSAL,
+  SIBLING,
+  TRIAGE_TAG,
+  makeCurrentInvestigation,
+  makeDetail,
+  makeInvestigation,
+} from "./testFixtures";
 
-function makeApi(opts: { investigationError?: string } = {}) {
+function makeApi(
+  opts: {
+    investigationError?: string;
+    detail?: () => AlertZeroProposalDetail;
+    investigation?: () => AlertZeroInvestigation;
+  } = {},
+) {
   const callTool = vi.fn(async (name: string) => {
-    if (name === ALERT_ZERO_APP_TOOLS.detail) return makeDetail();
+    if (name === ALERT_ZERO_APP_TOOLS.detail) return (opts.detail ?? makeDetail)();
     if (name === ALERT_ZERO_APP_TOOLS.investigation) {
       if (opts.investigationError) throw new Error(opts.investigationError);
-      return makeInvestigation();
+      return (opts.investigation ?? makeInvestigation)();
     }
     throw new Error(`unexpected tool ${name}`);
   });
@@ -65,6 +85,7 @@ const EXPECTED: Record<ProposalFieldKey, string | Record<string, string>> = {
   comment: "Emotet and Qbot are running under jsmith",
   actionWorkflowId: "system-alertzero-action-isolate-host",
   actionInput: "agent-5cdcd6f1d75392d9",
+  actionExecutionId: "action-exec-8888",
   status: { Header: "Failed", Provenance: "failed" },
   decision: "Approved",
   supersededBy: "prop-next-0003",
@@ -74,20 +95,27 @@ const EXPECTED: Record<ProposalFieldKey, string | Record<string, string>> = {
   impact: "High impact",
   confidence: "Medium confidence",
   category: "Respond",
+  skipDiscardReason: "Not needed",
   origin: "alertzero",
   expiresAt: formatDateTime(FULL_PROPOSAL.expiresAt),
   decidedBy: "Dana Analyst",
   decidedAt: formatDateTime(FULL_PROPOSAL.decidedAt),
+  decisionMode: "Auto-approved",
   dismissReason: "False positive",
   rationale: "approved after reviewing the Fleet status",
   executionError: "Endpoint agent offline",
   previousExecutionError: "Timeout contacting Fleet server",
+  gate: "Workflow gate",
   workflowExecutionId: "wf-exec-7777",
+  gateReleasedAt: formatDateTime(FULL_PROPOSAL.gateReleasedAt),
+  resolveExecutionId: "resolve-exec-9999",
+  liftedGateReleasedAt: formatDateTime(FULL_PROPOSAL.liftedGateReleasedAt),
   createdAt: formatDateTime(FULL_PROPOSAL.createdAt),
   createdBy: "Worker Service",
   action: "Isolates Elastic Defend endpoints from the network.",
   conversationTitle: "Phishing to Emotet/Qbot Infection Chain",
   conversationAgentId: "elastic-ai-agent",
+  conversationStatus: "Closed",
   conversationAssignees: "Riley Responder",
   entityIds: "host:host-win-analyst01",
 };
@@ -344,5 +372,500 @@ describe("ProposalDetail — failures and footer", () => {
     const calls = api.callTool.mock.calls.length;
     reload();
     await waitFor(() => expect(api.callTool.mock.calls.length).toBe(calls + 2));
+  });
+});
+
+type DetailProposal = AlertZeroProposalDetail["proposal"];
+
+function detailWith(overrides: Partial<DetailProposal>): () => AlertZeroProposalDetail {
+  return () => {
+    const detail = makeDetail();
+    return { ...detail, proposal: { ...detail.proposal, ...overrides } };
+  };
+}
+
+/** `FULL_PROPOSAL` as it looks while it still waits for a human. */
+const AWAITING: Partial<DetailProposal> = {
+  status: "pending",
+  decision: undefined,
+  decidedBy: undefined,
+  decidedAt: undefined,
+  decisionMode: undefined,
+  dismissReason: undefined,
+  rationale: undefined,
+  executionError: undefined,
+  supersededBy: undefined,
+};
+
+function section(container: HTMLElement, name: string): HTMLElement {
+  return container.querySelector(`[data-section="${name}"]`) as HTMLElement;
+}
+
+describe("ProposalDetail — decision mode, gate and investigation status", () => {
+  it("says a human decided when the decision mode is manual", async () => {
+    const { container } = renderDetail(makeApi({ detail: detailWith({ decisionMode: "manual" }) }));
+    await waitForLoaded(container);
+    const outcome = section(container, "Outcome");
+    expect(outcome.textContent).toContain("Approved");
+    expect(outcome.textContent).toContain("Decided by a person");
+    expect(outcome.textContent).not.toContain("Auto-approved");
+  });
+
+  it("flags a closed investigation in the header and explains it while the proposal is still open", async () => {
+    const { container } = renderDetail(makeApi({ detail: detailWith(AWAITING) }));
+    await waitForLoaded(container);
+    expect(within(section(container, "Header")).getByText("Closed")).toHaveClass("az-badge--warning");
+    expect(section(container, "Investigation").textContent).toContain(
+      "This investigation was closed while the proposal is still awaiting a decision.",
+    );
+  });
+
+  it("does not explain a closed investigation on a proposal that was already decided", async () => {
+    const { container } = renderDetail(makeApi());
+    await waitForLoaded(container);
+    expect(within(section(container, "Header")).getByText("Closed")).toHaveClass("az-badge--default");
+    expect(section(container, "Investigation").textContent).toContain("Closed");
+    expect(section(container, "Investigation").textContent).not.toContain("still awaiting a decision");
+  });
+
+  it("shows an open investigation as open, without a header badge", async () => {
+    const open = { conversationStatus: "open" } as const;
+    const { container } = renderDetail(makeApi({ detail: detailWith(open) }), {
+      card: toProposalCard({ ...FULL_PROPOSAL, ...open }),
+    });
+    await waitForLoaded(container);
+    expect(within(section(container, "Header")).queryByText("Closed")).toBeNull();
+    expect(within(section(container, "Investigation")).getByText("Open")).toBeInTheDocument();
+  });
+
+  const CAN_STILL_DECIDE = "that decision has not been recorded, so the proposal can still be decided";
+  const BEING_RECORDED = "the approval is being recorded";
+  const CAN_DECIDE_AGAIN = "that approval did not go through, so the proposal can be decided again";
+
+  async function provenanceOf(overrides: Partial<DetailProposal>): Promise<string> {
+    const { container } = renderDetail(makeApi({ detail: detailWith(overrides) }));
+    await waitForLoaded(container);
+    return section(container, "Provenance").textContent ?? "";
+  }
+
+  it("says a gateless proposal that was approved is being recorded", async () => {
+    const provenance = await provenanceOf({ ...AWAITING, gate: "none", skipDiscardReason: false });
+    expect(provenance).toContain("No gate");
+    expect(provenance).toContain(`Decision submitted${formatDateTime(FULL_PROPOSAL.gateReleasedAt)}`);
+    expect(provenance).toContain(BEING_RECORDED);
+    expect(provenance).not.toContain(CAN_STILL_DECIDE);
+    // Approved again after an earlier lift: that lift is history, not a prompt to decide.
+    expect(provenance).toContain("Earlier approval lifted");
+    expect(provenance).not.toContain(CAN_DECIDE_AGAIN);
+    expect(provenance).toContain("Asked when declining");
+  });
+
+  it("only notes an unrecorded submission on a gated proposal, never that it is in progress", async () => {
+    for (const gate of ["workflow", undefined] as const) {
+      const provenance = await provenanceOf({ ...AWAITING, gate, liftedGateReleasedAt: undefined });
+      expect(provenance, String(gate)).toContain(`Decision submitted${formatDateTime(FULL_PROPOSAL.gateReleasedAt)}`);
+      expect(provenance, String(gate)).toContain(CAN_STILL_DECIDE);
+      expect(provenance, String(gate)).not.toContain(BEING_RECORDED);
+      expect(provenance, String(gate)).not.toMatch(/in progress/i);
+      cleanup();
+    }
+  });
+
+  it("says a lifted approval can be decided again only while the proposal is undecided", async () => {
+    const undecided = await provenanceOf({ ...AWAITING, gate: "none", gateReleasedAt: undefined });
+    expect(undecided).toContain(`Earlier approval lifted${formatDateTime(FULL_PROPOSAL.liftedGateReleasedAt)}`);
+    expect(undecided).toContain(CAN_DECIDE_AGAIN);
+    cleanup();
+
+    // FULL_PROPOSAL is decided (approved, failed): the rows stay as plain history.
+    const decided = await provenanceOf({});
+    expect(decided).toContain(`Earlier approval lifted${formatDateTime(FULL_PROPOSAL.liftedGateReleasedAt)}`);
+    expect(decided).toContain(`Decision submitted${formatDateTime(FULL_PROPOSAL.gateReleasedAt)}`);
+    for (const note of [CAN_DECIDE_AGAIN, CAN_STILL_DECIDE, BEING_RECORDED]) {
+      expect(decided, note).not.toContain(note);
+    }
+    cleanup();
+
+    const expired = await provenanceOf({ ...AWAITING, status: "expired", gateReleasedAt: undefined });
+    expect(expired).toContain("Earlier approval lifted");
+    expect(expired).not.toContain(CAN_DECIDE_AGAIN);
+  });
+
+  it("hides the new fields when the server does not send them", async () => {
+    const { container } = renderDetail(
+      makeApi({
+        detail: detailWith({
+          actionExecutionId: undefined,
+          skipDiscardReason: undefined,
+          decisionMode: undefined,
+          gate: undefined,
+          gateReleasedAt: undefined,
+          resolveExecutionId: undefined,
+          liftedGateReleasedAt: undefined,
+          conversationStatus: undefined,
+        }),
+      }),
+      { card: toProposalCard({ ...FULL_PROPOSAL, conversationStatus: undefined }) },
+    );
+    await waitForLoaded(container);
+    const provenance = section(container, "Provenance").textContent ?? "";
+    for (const label of ["Gate", "Decision submitted", "Earlier approval lifted", "Resolve execution", "Action execution", "Decline reason"]) {
+      expect(provenance, label).not.toContain(label);
+    }
+    expect(section(container, "Outcome").textContent).not.toContain("Auto-approved");
+    expect(within(section(container, "Header")).queryByText("Closed")).toBeNull();
+  });
+
+  it("names what the action acts on", async () => {
+    const action = { ...FULL_PROPOSAL.action!, subject: ["host", "process"] };
+    const { container } = renderDetail(makeApi({ detail: detailWith({ action }) }));
+    await waitForLoaded(container);
+    expect(section(container, "What happens if you approve").textContent).toContain("Acts on host, process");
+  });
+
+  it("reads a single assignee stored as a bare string", async () => {
+    const { container } = renderDetail(
+      makeApi({ detail: detailWith({ conversationAssignees: undefined }), investigation: makeCurrentInvestigation }),
+    );
+    await waitForLoaded(container);
+    await waitFor(() => expect(section(container, "Investigation").textContent).toContain("Riley Responder"));
+  });
+});
+
+describe("ActionInputView — action inputs", () => {
+  function renderInput(actionWorkflowId: string, actionInput: Record<string, unknown>, ruleContext?: AlertZeroProposalDetail["ruleContext"]) {
+    return render(<ActionInputView actionWorkflowId={actionWorkflowId} actionInput={actionInput} ruleContext={ruleContext} />)
+      .container;
+  }
+
+  it("renders a memory dump as a process action", () => {
+    const container = renderInput(ACTION_WORKFLOW_IDS.memoryDump, {
+      endpoint_ids: ["agent-dump-1", "agent-dump-2"],
+      parameters: { type: "process", pid: 4242, future_param: "future-param-value" },
+      comment: "Capture the injected regsvr32",
+      future_input: "future-input-value",
+    });
+    const text = container.textContent ?? "";
+    expect(text).toContain("Dump the memory of process pid 4242 for offline analysis on 2 endpoints.");
+    for (const expected of ["agent-dump-1", "agent-dump-2", "Dump type", "Process", "Capture the injected regsvr32"]) {
+      expect(text, expected).toContain(expected);
+    }
+    expect(text).toContain("future_param");
+    expect(text).toContain("future-param-value");
+    expect(text).toContain("future_input");
+    expect(text).toContain("future-input-value");
+  });
+
+  it("identifies a memory dump target by entity id", () => {
+    const text =
+      renderInput(ACTION_WORKFLOW_IDS.memoryDump, {
+        endpoint_ids: ["agent-dump-1"],
+        parameters: { type: "process", entity_id: "entity-abc-123" },
+      }).textContent ?? "";
+    expect(text).toContain("Dump the memory of process by entity id for offline analysis on 1 endpoint.");
+    expect(text).toContain("entity-abc-123");
+  });
+
+  it("keeps showing kill_descendants on older kill-process proposals", () => {
+    const text =
+      renderInput(ACTION_WORKFLOW_IDS.killProcess, {
+        endpoint_ids: ["agent-1"],
+        parameters: { pid: 2052, kill_descendants: true, type: "not-a-dump" },
+      }).textContent ?? "";
+    expect(text).toContain("Kill process pid 2052 on 1 endpoint, including all descendant processes.");
+    expect(text).toContain("Kill descendants");
+    expect(text).not.toContain("Dump type");
+    expect(text).toContain("not-a-dump");
+  });
+
+  it("renders closing an Attack Discovery investigation", () => {
+    const container = renderInput(ACTION_WORKFLOW_IDS.closeAttackDiscoveryInvestigation, {
+      investigation_id: "conv-close-1",
+      attack_discovery_id: "ad-close-1",
+      close_reason: "false_positive",
+      attack_reason: "benign_positive",
+      summary: "The **macro** was a signed finance template.",
+      future_input: "future-input-value",
+    });
+    const text = container.textContent ?? "";
+    expect(text).toContain("as false positive.");
+    for (const expected of [
+      "Investigation",
+      "conv-close-1",
+      "Attack Discovery",
+      "ad-close-1",
+      "Close reason",
+      "False positive",
+      "Attack reason",
+      "Benign positive",
+      "Summary",
+      "was a signed finance template.",
+      "future_input",
+      "future-input-value",
+    ]) {
+      expect(text, expected).toContain(expected);
+    }
+    expect(container.querySelector("strong")?.textContent).toBe("false positive");
+    expect(text).not.toContain("investigation_id");
+  });
+
+  it("falls back to generic rows for close inputs in a shape it does not know", () => {
+    const text =
+      renderInput(ACTION_WORKFLOW_IDS.closeAttackDiscoveryInvestigation, {
+        investigation_id: "conv-close-1",
+        close_reason: { code: "odd-close-reason" },
+        attack_reason: "brand_new_reason",
+      }).textContent ?? "";
+    expect(text).toContain("Brand new reason");
+    expect(text).toContain("close_reason");
+    expect(text).toContain("odd-close-reason");
+  });
+
+  it("treats expected_revision and investigation_id as known enable-rule inputs", () => {
+    const input = { id: "rule-so-1", expected_revision: 7, investigation_id: "conv-1234", future_input: "future-input-value" };
+    const container = renderInput(ACTION_WORKFLOW_IDS.enableRule, input, {
+      current: { name: "Emotet Rule Name", enabled: false, revision: 9 },
+    });
+    const text = container.textContent ?? "";
+    expect(text).toContain("(currently disabled)");
+    expect(text).toContain("Emotet Rule Name");
+    expect(text).toContain("Expected rule revision 7");
+    expect(text).toContain("current 9");
+    expect(text).toContain("the rule changed since this was proposed");
+    expect(text).toContain("conv-1234");
+    expect(text).not.toContain("expected_revision");
+    expect(text).not.toContain("investigation_id");
+    expect(text).toContain("future_input");
+  });
+
+  it("renders an action it does not know generically", () => {
+    const text = renderInput("system-alertzero-action-from-the-future", { some_key: "some-future-value" }).textContent ?? "";
+    expect(text).toContain("some_key");
+    expect(text).toContain("some-future-value");
+  });
+});
+
+describe("ProposalDetail — evidence from current Kibana", () => {
+  async function openEvidence() {
+    const api = makeApi({ investigation: makeCurrentInvestigation });
+    const { container } = renderDetail(api);
+    await waitForLoaded(container);
+    expect(screen.getByRole("tab", { name: /Evidence/ }).textContent).toContain("26");
+    openTab(/Evidence/);
+    const body = container.querySelector(".azd-body") as HTMLElement;
+    const card = (id: string) => body.querySelector(`[data-attachment-id="${id}"]`) as HTMLElement;
+    return { body, card };
+  }
+
+  const NO_ALERTS = "No alerts carry this tag yet.";
+  const NOT_LOADED = "The alerts carrying this tag were not loaded.";
+
+  it("lists the alerts loaded for an attachment's tags and shows how many more match", async () => {
+    const { card } = await openEvidence();
+    const tagged = card("tagged-alerts");
+    expect(tagged.textContent).toContain("Alerts tagged");
+    expect(tagged.textContent).toContain(TRIAGE_TAG);
+    expect(tagged.textContent).toContain("Tagged Qbot Beacon");
+    expect(tagged.textContent).toContain("SRV-TAGGED");
+    expect(tagged.textContent).toContain("Tagged Credential Dump");
+    expect(tagged.querySelectorAll(".azd-alert")).toHaveLength(2);
+    expect(tagged.querySelector(".azd-count")?.textContent).toBe("2 of 5");
+    expect(tagged.textContent).toContain("More alerts matched than were loaded");
+    for (const wrong of [NO_ALERTS, NOT_LOADED, "none were loaded"]) expect(tagged.textContent, wrong).not.toContain(wrong);
+  });
+
+  it("says alerts match but none were loaded when the server's alert budget was spent", async () => {
+    const { card } = await openEvidence();
+    const spent = card("tagged-budget-spent");
+    expect(spent.textContent).toContain("az:budget-spent");
+    expect(spent.textContent).toContain("7 alerts match; none were loaded.");
+    expect(spent.textContent).not.toContain(NO_ALERTS);
+    expect(spent.querySelectorAll(".azd-alert")).toHaveLength(0);
+    expect(spent.querySelector(".azd-count")).toBeNull();
+
+    // A total with no id list at all reads the same way.
+    const totalOnly = card("tagged-total-only");
+    expect(totalOnly.textContent).toContain("1 alert matches; none were loaded.");
+    expect(totalOnly.textContent).not.toContain(NO_ALERTS);
+  });
+
+  it("shows the empty state only when the total is zero", async () => {
+    const { card } = await openEvidence();
+    const empty = card("tagged-empty");
+    expect(empty.textContent).toContain("Alerts tagged");
+    expect(empty.textContent).toContain("az:triage_investigation:conv-empty");
+    expect(empty.textContent).toContain(NO_ALERTS);
+    expect(empty.textContent).not.toContain(NOT_LOADED);
+    expect(empty.querySelectorAll(".azd-alert")).toHaveLength(0);
+    expect(empty.querySelector(".azd-count")).toBeNull();
+  });
+
+  it("stays neutral about a tagged attachment the server looked nothing up for", async () => {
+    const { card } = await openEvidence();
+    const unresolved = card("tagged-unresolved");
+    expect(unresolved.textContent).toContain("az:not-resolved");
+    expect(unresolved.textContent).toContain(NOT_LOADED);
+    expect(unresolved.textContent).not.toContain(NO_ALERTS);
+    expect(unresolved.textContent).not.toContain("none were loaded");
+    expect(unresolved.querySelector(".azd-count")).toBeNull();
+  });
+
+  it("does not claim an empty tag when ids came back empty without a total", async () => {
+    const api = makeApi({
+      investigation: () => ({ ...makeCurrentInvestigation(), attachmentAlertTotals: undefined }),
+    });
+    const { container } = renderDetail(api);
+    await waitForLoaded(container);
+    openTab(/Evidence/);
+    const card = (id: string) => container.querySelector(`[data-attachment-id="${id}"]`) as HTMLElement;
+    expect(card("tagged-empty").textContent).toContain(NOT_LOADED);
+    expect(card("tagged-empty").textContent).not.toContain(NO_ALERTS);
+    expect(card("tagged-alerts").querySelector(".azd-count")?.textContent).toBe("2");
+  });
+
+  it("shows listed alerts first and tagged ones after when an attachment has both", async () => {
+    const { card } = await openEvidence();
+    const mixed = card("mixed-alerts");
+    expect(mixed.textContent).toContain("Suspicious Regsvr32 Execution");
+    expect(mixed.textContent).toContain("Also alerts tagged");
+    expect(mixed.textContent).toContain("az:also-tagged");
+    expect(mixed.textContent).toContain("Tagged Qbot Beacon");
+    expect(mixed.querySelectorAll(".azd-alert")).toHaveLength(2);
+    expect(mixed.querySelector(".azd-count")?.textContent).toBe("2");
+    expect(mixed.textContent).toContain("mixed-label");
+
+    const listed = card("correlated-alerts-0");
+    expect(listed.textContent).toContain("Emotet Malware Detected");
+    expect(listed.textContent).not.toContain("Alerts tagged");
+    expect(listed.textContent).not.toContain("More alerts matched");
+  });
+
+  it("labels the newer attachment types and still renders their data", async () => {
+    const { body, card } = await openEvidence();
+    for (const [id, label, content] of [
+      ["hunt-result", "Hunt coordinator result", "hunt-finding-text"],
+      ["ai-brief", "Entity analytics AI brief", "ai-brief-text"],
+      ["discover-1", "Discover session", "discover-session-title"],
+      ["subject-1", "Investigation subject", "subject-alert-id"],
+      ["future-1", "Custom future type", "mystery-value"],
+    ]) {
+      expect(card(id).querySelector(".azd-att-type")?.textContent, id).toBe(label);
+      expect(card(id).textContent, id).toContain(content);
+    }
+    expect(card("hunt-result").textContent).toContain("Hidden");
+    expect(card("hunt-result").closest("[data-group]")).toHaveAttribute("data-group", "threat");
+    expect(card("discover-1").closest("[data-group]")).toHaveAttribute("data-group", "queries");
+    expect(card("att-proposal-current").closest("[data-group]")).toHaveAttribute("data-group", "proposals");
+    expect(card("hypotheses-1").closest("[data-group]")).toHaveAttribute("data-group", "hypotheses");
+    expect(body.textContent).toContain("Kill process regsvr32.exe");
+  });
+
+  it("renders Attack Discovery verdicts readably", async () => {
+    const { card } = await openEvidence();
+    const failed = card("verdict-failed");
+    expect(failed.closest("[data-group]")).toHaveAttribute("data-group", "verdict");
+    expect(within(failed).getByText("Analysis failed")).toHaveClass("az-badge--default");
+    expect(failed.textContent).toContain("The analysis could not complete.");
+    expect(failed.textContent).toContain("attempt");
+
+    const truePositive = card("analysis-verdict");
+    expect(within(truePositive).getByText("True positive")).toHaveClass("az-badge--danger");
+    expect(truePositive.textContent).toContain("Rationale");
+    expect(truePositive.textContent).toContain("supports the chain");
+  });
+});
+
+describe("ProposalDetail — agent activity from current Kibana", () => {
+  async function openActivity() {
+    const api = makeApi({ investigation: makeCurrentInvestigation });
+    const { container } = renderDetail(api);
+    await waitForLoaded(container);
+    expect(screen.getByRole("tab", { name: /Agent activity/ }).textContent).toContain("21");
+    openTab(/Agent activity/);
+    return container.querySelector(".azd-body") as HTMLElement;
+  }
+
+  it("renders the newer step types readably and unknown ones generically", async () => {
+    const body = await openActivity();
+    for (const text of [
+      "Interim answer",
+      "Interim: the C2 beacon is confirmed.",
+      "Delivered message",
+      "Delivered: paging the on-call responder.",
+      "slack-soc",
+      "Injected context",
+      "relevant-skills",
+      "<relevant_skills>proposal-management</relevant_skills>",
+      "skill_count",
+      "Checking which hosts beaconed to the C2 address",
+      "platform.core.search",
+      "Brand new step",
+      "future-step-payload",
+      "Model reasoning",
+      "unreadable-shape-thought",
+    ]) {
+      expect(body.textContent, text).toContain(text);
+    }
+
+    const thinking = within(body).getAllByRole("button", { name: /Thinking/ });
+    expect(thinking).toHaveLength(2);
+    for (const toggle of thinking) fireEvent.click(toggle);
+    expect(body.textContent).toContain("Let me pull the alerts first.");
+    expect(body.textContent).toContain("Model reasoning: the dropper chain matches Emotet.");
+    expect(body.textContent).toContain("sig-abc");
+
+    const intentCall = within(body).getByText("Checking which hosts beaconed to the C2 address").closest(".azd-tool") as HTMLElement;
+    fireEvent.click(within(intentCall).getByRole("button", { name: /Call details/ }));
+    expect(intentCall.textContent).toContain("invocation");
+    expect(intentCall.textContent).toContain("dynamic");
+  });
+
+  it("labels the newer event types and summarises the ones it understands", async () => {
+    const body = await openActivity();
+    for (const text of [
+      "Agent posted: containment is ready for review.",
+      "Thread started",
+      "thread-started-1",
+      "Thread created",
+      "thread-created-1",
+      "Conversation created",
+      "Title changed",
+      '"New investigation" → "Phishing to Emotet/Qbot Infection Chain"',
+      "Investigation details updated",
+      "Changed: status, close_reason",
+      "template_version",
+      "Participants added",
+      "Participants removed",
+      "Visibility changed",
+      "private → public",
+      "Severity changed",
+      "high → critical",
+      "Investigation run failed",
+      "Connector quota exceeded",
+      "exec-failed-1",
+      "Re-run the triage",
+      "Investigation run timed out",
+      "No response after 30 minutes",
+      "bar-future",
+    ]) {
+      expect(body.textContent, text).toContain(text);
+    }
+    expect(within(body).getByRole("button", { name: /Restored\s*Note/ })).toBeInTheDocument();
+    expect(within(body).getByText("Investigation run failed").closest(".azd-sys")).toHaveClass("azd-sys--danger");
+    expect(within(body).getByText("Investigation run timed out").closest(".azd-sys")).toHaveClass("azd-sys--warning");
+
+    const agentMessage = within(body).getByText("Agent posted: containment is ready for review.").closest(".azd-msg") as HTMLElement;
+    expect(agentMessage).toHaveClass("azd-msg--bot");
+    expect(agentMessage.textContent).toContain("Agent");
+    expect(agentMessage.textContent).toContain("channel");
+  });
+
+  it("shows a closed investigation with a single assignee and a single workflow run", async () => {
+    const body = await openActivity();
+    const card = within(body).getByRole("region", { name: "Investigation" });
+    expect(within(card).getByText("Closed")).toBeInTheDocument();
+    expect(card.textContent).toContain("Riley Responder");
+    expect(card.textContent).toContain("wf-run-single");
+    expect(card.textContent).toContain("resolved");
   });
 });

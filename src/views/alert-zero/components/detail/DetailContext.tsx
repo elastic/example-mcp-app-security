@@ -20,6 +20,12 @@ export interface DetailContextValue {
   readonly proposalsById: ReadonlyMap<string, ProposalWithMetadata>;
   readonly attachmentsById: ReadonlyMap<string, ConversationAttachment>;
   readonly alerts: Readonly<Record<string, EnrichedAlert>>;
+  /** Attachment id → alert ids the server resolved from a `security.alerts` attachment's tags. */
+  readonly attachmentAlertIds: Readonly<Record<string, readonly string[]>>;
+  /** Attachment id → how many alerts match its tags in total (can exceed the ids that were loaded). */
+  readonly attachmentAlertTotals: Readonly<Record<string, number>>;
+  /** True when more alerts matched than the server loaded. */
+  readonly alertsTruncated: boolean;
   /** Undefined when the host gave no `onSelectProposal`. */
   readonly selectProposal?: (id: string) => void;
   /** Switch to the Evidence tab and highlight an attachment. */
@@ -39,6 +45,9 @@ const DEFAULT_CONTEXT: DetailContextValue = {
   proposalsById: new Map(),
   attachmentsById: new Map(),
   alerts: {},
+  attachmentAlertIds: {},
+  attachmentAlertTotals: {},
+  alertsTruncated: false,
   jumpToAttachment: noop,
 };
 

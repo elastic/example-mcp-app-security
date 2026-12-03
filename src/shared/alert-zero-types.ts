@@ -28,6 +28,10 @@ export const PROPOSAL_STATUSES = [
 export type ProposalStatus = (typeof PROPOSAL_STATUSES)[number];
 
 export type ProposalDecision = "approved" | "dismissed";
+/** `auto` when a Worker's autonomy approved the proposal without a human answering. */
+export type ProposalDecisionMode = "manual" | "auto";
+/** Who owns the lifecycle: a parked gate workflow, or (`none`) the proposals service itself. */
+export type ProposalGate = "workflow" | "none";
 export type ProposalImpact = "low" | "medium" | "high" | "critical";
 export type ProposalConfidence = "low" | "medium" | "high";
 export type ProposalOrigin = "alertzero" | "nightshift" | "context_engine" | "agent_builder";
@@ -67,9 +71,11 @@ export const ACTION_WORKFLOW_IDS = {
   createRule: "system-alertzero-action-create-rule",
   enableRule: "system-alertzero-action-enable-rule",
   installPrebuiltRule: "system-alertzero-action-install-prebuilt-rule",
+  closeAttackDiscoveryInvestigation: "system-alertzero-action-close-attack-discovery-investigation",
   isolateHost: "system-alertzero-action-isolate-host",
   killProcess: "system-alertzero-action-kill-process",
   suspendProcess: "system-alertzero-action-suspend-process",
+  memoryDump: "system-alertzero-action-memory-dump",
 } as const;
 
 export interface ProposalUser {
@@ -87,6 +93,8 @@ export interface ProposalActionMetadata {
   readonly impact?: ProposalImpact;
   readonly reversible?: boolean;
   readonly approvalPolicy?: "always-gate" | "autonomy-dependent";
+  /** What the action acts on (`host`, `process`), when the workflow declares it. */
+  readonly subject?: string | readonly string[];
 }
 
 /** Stored proposal record (`proposalSchema`). */
@@ -98,6 +106,8 @@ export interface Proposal {
   readonly comment: string;
   readonly actionWorkflowId?: string;
   readonly actionInput?: Record<string, unknown>;
+  /** The action workflow's own run, stamped once the proposal settles as succeeded or failed. */
+  readonly actionExecutionId?: string;
   readonly status: ProposalStatus;
   readonly decision?: ProposalDecision;
   readonly supersededBy?: string;
@@ -107,15 +117,26 @@ export interface Proposal {
   readonly impact: ProposalImpact;
   readonly confidence: ProposalConfidence;
   readonly category?: string;
+  /** Declining needs no reason (e.g. a to-do the analyst carries out themselves). */
+  readonly skipDiscardReason?: boolean;
   readonly origin: ProposalOrigin;
   readonly expiresAt?: string;
   readonly decidedBy?: ProposalUser;
   readonly decidedAt?: string;
+  readonly decisionMode?: ProposalDecisionMode;
   readonly dismissReason?: DismissReason;
   readonly rationale?: string;
   readonly executionError?: string;
   readonly previousExecutionError?: string;
+  /** Absent on records written before the field existed, which reads as `workflow`. */
+  readonly gate?: ProposalGate;
   readonly workflowExecutionId?: string;
+  /** Set once approve/dismiss released the gate: the decision is in flight. */
+  readonly gateReleasedAt?: string;
+  /** Gateless action proposals only: the run the approval started. */
+  readonly resolveExecutionId?: string;
+  /** `gateReleasedAt` of an approval whose run ended without deciding; the proposal can be decided again. */
+  readonly liftedGateReleasedAt?: string;
   readonly createdAt: string;
   readonly createdBy?: ProposalUser;
 }
@@ -128,7 +149,14 @@ export interface ProposalWithMetadata extends Proposal {
 export interface ProposalItem extends ProposalWithMetadata {
   readonly conversationTitle?: string;
   readonly conversationAgentId?: string;
+  /** Status of the investigation, from conversation metadata. Absent when unset or unreadable. */
+  readonly conversationStatus?: "open" | "closed";
   readonly conversationAssignees: readonly string[];
+  /**
+   * Impacted entity ids of the investigation. Kibana no longer returns this on
+   * queue rows, so the service fills it from the investigation's impact
+   * (best effort).
+   */
   readonly entityIds?: readonly string[];
 }
 
@@ -144,6 +172,7 @@ export const PROPOSAL_FIELD_KEYS = [
   "comment",
   "actionWorkflowId",
   "actionInput",
+  "actionExecutionId",
   "status",
   "decision",
   "supersededBy",
@@ -153,20 +182,27 @@ export const PROPOSAL_FIELD_KEYS = [
   "impact",
   "confidence",
   "category",
+  "skipDiscardReason",
   "origin",
   "expiresAt",
   "decidedBy",
   "decidedAt",
+  "decisionMode",
   "dismissReason",
   "rationale",
   "executionError",
   "previousExecutionError",
+  "gate",
   "workflowExecutionId",
+  "gateReleasedAt",
+  "resolveExecutionId",
+  "liftedGateReleasedAt",
   "createdAt",
   "createdBy",
   "action",
   "conversationTitle",
   "conversationAgentId",
+  "conversationStatus",
   "conversationAssignees",
   "entityIds",
 ] as const satisfies readonly (keyof ProposalItem)[];
@@ -197,6 +233,8 @@ export interface AlertZeroProposalCard {
   readonly revision?: number;
   readonly hasPreviousExecutionError: boolean;
   readonly investigationTitle?: string;
+  /** `closed` when the investigation was closed while this proposal is still open. */
+  readonly investigationStatus?: "open" | "closed";
   readonly agentId?: string;
   readonly assignees: readonly ResolvedUser[];
   readonly assignedToMe: boolean;
@@ -212,11 +250,13 @@ export type AlertZeroAvailabilityState =
   | "enabled"
   | "plugin_disabled"
   | "space_not_found"
+  | "space_unsupported"
   | "disabled_in_space"
   | "license"
   | "serverless_tier"
   | "missing_privileges"
   | "dependencies_unavailable"
+  | "unauthorized"
   | "unreachable";
 
 export interface AlertZeroStatus {
@@ -355,7 +395,8 @@ export interface ConversationRound {
 export interface InvestigationMetadata {
   readonly status?: "open" | "closed";
   readonly severity?: string;
-  readonly assignees?: readonly string[];
+  /** Kibana stores a single assignee as a bare string; read it with `normalizeAssignees`. */
+  readonly assignees?: readonly string[] | string;
   readonly verdict?: string;
   readonly summary?: string;
   readonly description?: string;
@@ -398,8 +439,22 @@ export interface AlertZeroInvestigation {
   /** Conversation with attachments merged from `?include_deleted=true` (inactive ones keep `active: false`). */
   readonly conversation: Conversation;
   readonly assignees: readonly ResolvedUser[];
-  /** Alert id → summary for ids referenced by `security.alerts` / `security.attack_discovery` attachments. */
+  /** Alert id → summary for alerts referenced by `security.alerts` / `security.attack_discovery` attachments. */
   readonly alerts: Record<string, EnrichedAlert>;
+  /**
+   * Attachment id → alert ids, for `security.alerts` attachments that reference
+   * their alerts by workflow tag (`data.tags`) instead of listing `alertIds`.
+   * Each id is a key of `alerts`. Capped; `alertsTruncated` says when.
+   */
+  readonly attachmentAlertIds?: Record<string, readonly string[]>;
+  /**
+   * Attachment id → how many alerts match the attachment's tags in total, for
+   * the same attachments as `attachmentAlertIds`. Larger than the id list when
+   * only some (or none) of the matches were loaded.
+   */
+  readonly attachmentAlertTotals?: Record<string, number>;
+  /** True when more alerts matched than were loaded. */
+  readonly alertsTruncated?: boolean;
   readonly links: AlertZeroLinks;
 }
 
@@ -465,6 +520,15 @@ export function isAwaitingDecision(p: Pick<Proposal, "status" | "decision">): bo
   return p.status === "pending" && !p.decision;
 }
 
+/**
+ * `metadata.assignees` as a list. Kibana stores a single assignee as a bare
+ * string, and conversations written before the field existed have none.
+ */
+export function normalizeAssignees(value: unknown): string[] {
+  if (typeof value === "string") return value ? [value] : [];
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string" && v !== "") : [];
+}
+
 export function spacePrefix(spaceId?: string): string {
   return !spaceId || spaceId === "default" ? "" : `/s/${encodeURIComponent(spaceId)}`;
 }
@@ -520,7 +584,8 @@ export function summarizeActionTargets(
     case ACTION_WORKFLOW_IDS.isolateHost:
       return [plural(endpoints.length, "endpoint")];
     case ACTION_WORKFLOW_IDS.killProcess:
-    case ACTION_WORKFLOW_IDS.suspendProcess: {
+    case ACTION_WORKFLOW_IDS.suspendProcess:
+    case ACTION_WORKFLOW_IDS.memoryDump: {
       const proc =
         params.pid !== undefined
           ? `pid ${String(params.pid)}`
@@ -528,6 +593,7 @@ export function summarizeActionTargets(
             ? `entity ${tailEllipsis(String(params.entity_id))}`
             : "process";
       const out = [proc, plural(endpoints.length, "endpoint")];
+      // Dropped from the action's schema; still shown on proposals created before that.
       if (params.kill_descendants === true) out.push("with descendants");
       return out;
     }
@@ -545,6 +611,12 @@ export function summarizeActionTargets(
       return [`prebuilt rule ${String(input.rule_id ?? "?")} v${String(input.version ?? "?")}`];
     case ACTION_WORKFLOW_IDS.handoffToForensics:
       return [`attack discovery ${String(input.attack_discovery_id ?? "?")}`];
+    case ACTION_WORKFLOW_IDS.closeAttackDiscoveryInvestigation:
+      return [
+        `investigation ${String(input.investigation_id ?? "?")}`,
+        `attack discovery ${String(input.attack_discovery_id ?? "?")}`,
+        ...(input.close_reason !== undefined ? [`close as ${String(input.close_reason)}`] : []),
+      ];
     default:
       return Object.keys(input);
   }
@@ -592,6 +664,7 @@ export function toProposalCard(
     revision: p.revision,
     hasPreviousExecutionError: Boolean(p.previousExecutionError),
     investigationTitle: p.conversationTitle,
+    investigationStatus: p.conversationStatus,
     agentId: p.conversationAgentId,
     assignees,
     assignedToMe: Boolean(opts.currentUserUid && assigneeUids.includes(opts.currentUserUid)),

@@ -19,6 +19,7 @@ import {
   asStringArray,
   humanize,
   isRecord,
+  ownValue,
   safeJson,
   severityTone,
   stableJson,
@@ -128,29 +129,41 @@ function IsolateHostInput({ input, investigation }: { readonly input: Record<str
   );
 }
 
+/** How each process action reads in the lead sentence: `<before> <process> <after> on N endpoints`. */
+const PROCESS_VERBS = {
+  Kill: { before: "Kill", after: "" },
+  Suspend: { before: "Suspend", after: "" },
+  "Dump memory": { before: "Dump the memory of", after: " for offline analysis" },
+} as const;
+
 function ProcessInput({
   input,
   verb,
   investigation,
 }: {
   readonly input: Record<string, unknown>;
-  readonly verb: "Kill" | "Suspend";
+  readonly verb: keyof typeof PROCESS_VERBS;
   readonly investigation?: AlertZeroInvestigation;
 }) {
   const ids = asStringArray(input.endpoint_ids);
   const params = isRecord(input.parameters) ? input.parameters : {};
   const pid = asString(params.pid);
   const entityId = asString(params.entity_id);
+  // Only the memory-dump schema has `parameters.type`; on other actions it stays an unrecognised key.
+  const dumpType = verb === "Dump memory" ? asString(params.type) : undefined;
+  const knownParams = ["pid", "entity_id", "kill_descendants", ...(dumpType === undefined ? [] : ["type"])];
+  const { before, after } = PROCESS_VERBS[verb];
   return (
     <div className="azd-action-input">
       <div className="azd-action-lead">
-        {verb} {pid ? <>process <strong>pid {pid}</strong></> : entityId ? "process by entity id" : "a process"} on{" "}
-        <strong>{ids.length}</strong> endpoint{ids.length === 1 ? "" : "s"}
+        {before} {pid ? <>process <strong>pid {pid}</strong></> : entityId ? "process by entity id" : "a process"}
+        {after} on <strong>{ids.length}</strong> endpoint{ids.length === 1 ? "" : "s"}
         {params.kill_descendants === true ? ", including all descendant processes" : ""}.
       </div>
       <Fields>
         <Field label="PID">{pid && <IdValue value={pid} label="pid" />}</Field>
         <Field label="Entity id">{entityId && <IdValue value={entityId} label="process entity id" />}</Field>
+        <Field label="Dump type">{dumpType && <Badge tone="hollow">{humanize(dumpType)}</Badge>}</Field>
         {"kill_descendants" in params && (
           <Field label="Kill descendants">
             <Badge tone={params.kill_descendants === true ? "warning" : "default"}>
@@ -162,7 +175,7 @@ function ProcessInput({
           <EndpointList ids={ids} />
         </Field>
       </Fields>
-      <ExtraKeys obj={params} known={["pid", "entity_id", "kill_descendants"]} title="Other parameters" />
+      <ExtraKeys obj={params} known={knownParams} title="Other parameters" />
       <AffectedHosts investigation={investigation} />
       <ActionComment text={input.comment} />
       <ExtraKeys obj={input} known={["endpoint_ids", "parameters", "comment"]} />
@@ -384,8 +397,13 @@ function CreateRuleInput({ input }: { readonly input: Record<string, unknown> })
   );
 }
 
+function isScalarInput(value: unknown): boolean {
+  return typeof value === "string" || typeof value === "number";
+}
+
 function EnableRuleInput({ input, ruleContext }: { readonly input: Record<string, unknown>; readonly ruleContext?: RuleContext }) {
   const enabled = ruleContext?.current?.enabled;
+  const expectedRevision = isScalarInput(input.expected_revision) ? input.expected_revision : undefined;
   return (
     <div className="azd-action-input">
       <div className="azd-action-lead">
@@ -393,7 +411,106 @@ function EnableRuleInput({ input, ruleContext }: { readonly input: Record<string
         {enabled === true ? " (it is already enabled)" : enabled === false ? " (currently disabled)" : ""}.
       </div>
       <RuleHeading id={asString(input.id)} ruleContext={ruleContext} />
-      <ExtraKeys obj={input} known={["id"]} />
+      <RevisionCheck expected={expectedRevision} ruleContext={ruleContext} />
+      <Fields>
+        <Field label="Investigation">
+          {asString(input.investigation_id) && (
+            <IdValue value={asString(input.investigation_id) as string} label="investigation id" />
+          )}
+        </Field>
+      </Fields>
+      <ExtraKeys
+        obj={input}
+        known={[
+          "id",
+          // Known only when rendered above; any other shape falls through to "Other inputs".
+          ...(expectedRevision === undefined ? [] : ["expected_revision"]),
+          ...(asString(input.investigation_id) ? ["investigation_id"] : []),
+        ]}
+      />
+    </div>
+  );
+}
+
+const CLOSE_REASON_LABELS: Record<string, string> = {
+  false_positive: "False positive",
+  benign: "Benign",
+  resolved: "Resolved",
+  duplicate: "Duplicate",
+  other: "Other",
+};
+
+const ATTACK_REASON_LABELS: Record<string, string> = {
+  false_positive: "False positive",
+  true_positive: "True positive",
+  benign_positive: "Benign positive",
+  duplicate: "Duplicate",
+  other: "Other",
+};
+
+function reasonTone(reason: string): "danger" | "success" | "default" {
+  if (reason === "true_positive") return "danger";
+  if (reason === "false_positive" || reason === "benign" || reason === "benign_positive") return "success";
+  return "default";
+}
+
+function ReasonBadge({ value, labels }: { readonly value: string; readonly labels: Record<string, string> }) {
+  return (
+    <Badge tone={reasonTone(value)} title={value}>
+      {ownValue(labels, value) ?? humanize(value)}
+    </Badge>
+  );
+}
+
+function CloseAttackDiscoveryInvestigationInput({ input }: { readonly input: Record<string, unknown> }) {
+  const investigationId = asString(input.investigation_id);
+  const attackDiscoveryId = asString(input.attack_discovery_id);
+  const closeReason = asString(input.close_reason);
+  const attackReason = asString(input.attack_reason);
+  const summary = typeof input.summary === "string" ? input.summary : undefined;
+  const shown = Object.entries({
+    investigation_id: investigationId,
+    attack_discovery_id: attackDiscoveryId,
+    close_reason: closeReason,
+    attack_reason: attackReason,
+    summary,
+  })
+    .filter(([, v]) => v !== undefined)
+    .map(([k]) => k);
+  return (
+    <div className="azd-action-input">
+      <div className="azd-action-lead">
+        Close this investigation together with the Attack Discovery attack it was opened for and that attack&apos;s
+        detection alerts
+        {closeReason ? (
+          <>
+            {" "}
+            as <strong>{(ownValue(CLOSE_REASON_LABELS, closeReason) ?? humanize(closeReason)).toLowerCase()}</strong>
+          </>
+        ) : null}
+        .
+      </div>
+      <Fields>
+        <Field label="Investigation">
+          {investigationId && <IdValue value={investigationId} label="investigation id" />}
+        </Field>
+        <Field label="Attack Discovery">
+          {attackDiscoveryId && <IdValue value={attackDiscoveryId} label="attack discovery id" />}
+        </Field>
+        <Field label="Close reason">
+          {closeReason && <ReasonBadge value={closeReason} labels={CLOSE_REASON_LABELS} />}
+        </Field>
+        <Field label="Attack reason">
+          {attackReason && (
+            <span className="azd-badges">
+              <ReasonBadge value={attackReason} labels={ATTACK_REASON_LABELS} />
+              <span className="azd-muted">recorded on the attack and its alerts</span>
+            </span>
+          )}
+        </Field>
+        <Field label="Summary">{summary && <Markdown text={summary} />}</Field>
+      </Fields>
+      <ExtraKeys obj={input} known={shown} />
     </div>
   );
 }
@@ -480,6 +597,10 @@ export function ActionInputView({ actionWorkflowId, actionInput, ruleContext, in
       return <ProcessInput input={actionInput} verb="Kill" investigation={investigation} />;
     case ACTION_WORKFLOW_IDS.suspendProcess:
       return <ProcessInput input={actionInput} verb="Suspend" investigation={investigation} />;
+    case ACTION_WORKFLOW_IDS.memoryDump:
+      return <ProcessInput input={actionInput} verb="Dump memory" investigation={investigation} />;
+    case ACTION_WORKFLOW_IDS.closeAttackDiscoveryInvestigation:
+      return <CloseAttackDiscoveryInvestigationInput input={actionInput} />;
     case ACTION_WORKFLOW_IDS.closeAlertsFp:
       return <CloseAlertsInput input={actionInput} />;
     case ACTION_WORKFLOW_IDS.editRule:

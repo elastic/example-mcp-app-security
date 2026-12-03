@@ -23,12 +23,15 @@ import { Spinner } from "./DecisionDialog";
 import {
   APPLY_POLL_INTERVAL_MS,
   APPLY_POLL_MAX_ATTEMPTS,
+  APPROVAL_LIFTED_MESSAGE,
   approveArgs,
   approveButtonTone,
+  approveLabel,
   decisionAvailability,
   dismissArgs,
   interpretDecisionResult,
   isApplying,
+  isLiftedAndDecidable,
   isSettled,
   proposalImpact,
   settledToast,
@@ -53,7 +56,9 @@ interface Watch {
 
 type WatchEnd =
   | { readonly type: "settled"; readonly proposal: ProposalWithMetadata }
-  | { readonly type: "timeout"; readonly proposal: ProposalWithMetadata };
+  | { readonly type: "timeout"; readonly proposal: ProposalWithMetadata }
+  /** Kibana lifted the approval being watched: the proposal is undecided and decidable again. */
+  | { readonly type: "lifted"; readonly proposal: ProposalWithMetadata };
 
 interface OpenDialog {
   readonly kind: DecisionKind;
@@ -121,10 +126,39 @@ export function DecisionBar({ loaded, reload, api, spaceId, onDecided }: Decisio
     if (applying && ended === null && !watchRef.current) setWatch({ mode: "applying" });
   }, [applying, ended, setWatch]);
 
+  // The `liftedGateReleasedAt` this bar last acted on (the one it mounted with, to begin with),
+  // so each lifted approval reopens the bar exactly once, whether a poll or a reload reports it.
+  const liftedAt = p.liftedGateReleasedAt;
+  const liftedDecidable = isLiftedAndDecidable(p);
+  const handledLifted = useRef(liftedAt);
+
+  /** Offer Approve / Decline again after Kibana lifted an approval that did not go through. */
+  const reopen = useCallback(
+    (lifted: string | undefined) => {
+      handledLifted.current = lifted;
+      setWatch(null);
+      setEnded(null);
+      setDecided(false);
+      live.current.toast.show({ message: APPROVAL_LIFTED_MESSAGE, tone: "info" });
+    },
+    [setWatch],
+  );
+
+  // The reloaded proposal shows a newly lifted approval (e.g. after the watch stopped or timed out).
+  useEffect(() => {
+    if (liftedDecidable && liftedAt !== handledLifted.current) reopen(liftedAt);
+  }, [liftedAt, liftedDecidable, reopen]);
+
   const finish = useCallback(
     (end: WatchEnd) => {
-      setWatch(null);
       const { toast: t, reload: r, onDecided: done } = live.current;
+      if (end.type === "lifted") {
+        reopen(end.proposal.liftedGateReleasedAt);
+        r();
+        done();
+        return;
+      }
+      setWatch(null);
       if (end.type === "settled") {
         setEnded("settled");
         t.show(settledToast(end.proposal));
@@ -135,7 +169,7 @@ export function DecisionBar({ loaded, reload, api, spaceId, onDecided }: Decisio
       r();
       done();
     },
-    [setWatch],
+    [setWatch, reopen],
   );
 
   useEffect(() => {
@@ -156,6 +190,10 @@ export function DecisionBar({ loaded, reload, api, spaceId, onDecided }: Decisio
       }
       if (last && isSettled(last)) {
         finish({ type: "settled", proposal: last });
+        return;
+      }
+      if (last && isLiftedAndDecidable(last) && last.liftedGateReleasedAt !== handledLifted.current) {
+        finish({ type: "lifted", proposal: last });
         return;
       }
       if (attempts >= APPLY_POLL_MAX_ATTEMPTS) {
@@ -272,7 +310,7 @@ export function DecisionBar({ loaded, reload, api, spaceId, onDecided }: Decisio
       content = (
         <div className="azdec-bar">
           {reason && (
-            <p id={noteId} className="azdec-note" role="note">
+            <p id={noteId} className="azdec-note" role={availability.inFlight ? "status" : "note"}>
               {reason}
             </p>
           )}
@@ -295,7 +333,7 @@ export function DecisionBar({ loaded, reload, api, spaceId, onDecided }: Decisio
               aria-haspopup="dialog"
               onClick={() => openDialog("approve")}
             >
-              Approve
+              {approveLabel(p)}
             </button>
           </div>
         </div>

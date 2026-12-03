@@ -17,9 +17,12 @@ import { WarningIcon } from "../detail/icons";
 import { Badge, Collapsible, JsonBlock } from "../detail/primitives";
 import { DecisionDialog, InlineError, RationaleField, Spinner } from "./DecisionDialog";
 import {
+  APPROVE_LABEL,
+  MARK_APPLIED_LABEL,
   RATIONALE_MAX,
   approveButtonTone,
   hasAutomatedAction,
+  isTodoProposal,
   proposalImpact,
   validateRationale,
 } from "./decision";
@@ -58,10 +61,11 @@ export function ApproveDialog({ proposal: p, submitting, error, onCancel, onConf
   const reversible = p.action?.reversible;
   const targets = withAction ? summarizeActionTargets(p.actionWorkflowId, p.actionInput) : [];
   const rationaleError = validateRationale(rationale);
+  const todo = isTodoProposal(p);
 
   return (
     <DecisionDialog
-      title={`Approve "${p.title}"?`}
+      title={todo ? `Mark "${p.title}" as applied?` : `Approve "${p.title}"?`}
       onClose={onCancel}
       busy={submitting}
       className="azdec-dialog--approve"
@@ -77,7 +81,7 @@ export function ApproveDialog({ proposal: p, submitting, error, onCancel, onConf
             disabled={submitting || Boolean(rationaleError)}
           >
             {submitting && <Spinner />}
-            {withAction ? "Approve and run" : "Approve"}
+            {todo ? MARK_APPLIED_LABEL : withAction ? "Approve and run" : APPROVE_LABEL}
           </button>
         </>
       }
@@ -111,7 +115,11 @@ export function ApproveDialog({ proposal: p, submitting, error, onCancel, onConf
           </Collapsible>
         </section>
       ) : (
-        <p className="azdec-note azdec-note--block">Approving records your decision; no automated action runs.</p>
+        <p className="azdec-note azdec-note--block">
+          {todo
+            ? "Marking this as applied records that you carried out the work yourself; nothing runs."
+            : "Approving records your decision; no automated action runs."}
+        </p>
       )}
 
       {withAction && reversible === false && (
@@ -124,7 +132,7 @@ export function ApproveDialog({ proposal: p, submitting, error, onCancel, onConf
       <RationaleField
         label="Rationale"
         hint="(optional)"
-        placeholder="Why are you approving? Saved with the decision."
+        placeholder={todo ? "What did you do? Saved with the decision." : "Why are you approving? Saved with the decision."}
         value={rationale}
         onChange={setRationale}
         error={rationaleError}

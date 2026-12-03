@@ -68,6 +68,14 @@ export function ProposalCard({ card, selected, onSelect, now, showInvestigation 
               Retry
             </span>
           )}
+          {card.investigationStatus === "closed" && (
+            <span
+              className="az-badge az-badge--warning"
+              title="This investigation was closed while the proposal is still awaiting a decision"
+            >
+              Investigation closed
+            </span>
+          )}
         </span>
         <AssigneeAvatars assignees={card.assignees} />
       </span>

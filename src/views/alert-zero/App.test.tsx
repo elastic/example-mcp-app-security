@@ -179,6 +179,27 @@ describe("Alert Zero AppContent — bootstrap", () => {
     );
     expect(listCalls(app)).toHaveLength(0);
   });
+
+  it("badges a pending proposal whose investigation was closed", () => {
+    const app = makeApp(() => toolResult(listResult()));
+    const payload = listResult({
+      proposals: [
+        card({ id: "p1", category: "respond", title: "On a closed investigation", investigationStatus: "closed" }),
+        card({ id: "p2", category: "respond", title: "On an open investigation", investigationStatus: "open" }),
+        card({ id: "p3", category: "configure", title: "Status unknown" }),
+      ],
+    });
+    const ctx = makeContext(app, { status: "ready", envelope: createMcpAppBootstrap("alert-zero", payload) });
+    const { getAllByText, getByRole } = renderAppContent(ctx);
+
+    const badges = getAllByText("Investigation closed");
+    expect(badges).toHaveLength(1);
+    expect(badges[0]).toHaveClass("az-badge--warning");
+    expect(getByRole("button", { name: /On a closed investigation/ }).contains(badges[0])).toBe(true);
+
+    fireEvent.click(within(getByRole("group", { name: "Group by" })).getByRole("button", { name: "Investigation" }));
+    expect(getAllByText("Investigation closed")).toHaveLength(1);
+  });
 });
 
 describe("Alert Zero AppContent — unavailable state", () => {

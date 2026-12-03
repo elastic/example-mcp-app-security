@@ -6,7 +6,7 @@
  */
 
 import type { AttachmentVersion, ConversationAttachment } from "../../../../shared/alert-zero-types";
-import { asArray, asString, csvCell, humanize, isRecord } from "./helpers";
+import { asArray, asString, asStringArray, csvCell, humanize, isRecord, ownValue } from "./helpers";
 
 export type EvidenceGroupId =
   | "proposals"
@@ -54,10 +54,13 @@ const TYPE_INFO: Record<string, { readonly label: string; readonly group: Eviden
   "security.rule": { label: "Detection rule", group: "rules" },
   "security.threat": { label: "Threat", group: "threat" },
   "security.significant_security_event": { label: "Significant security event", group: "threat" },
+  "security.hunt_coordinator_result": { label: "Hunt coordinator result", group: "threat" },
   esql: { label: "ES|QL query", group: "queries" },
+  "discover.session": { label: "Discover session", group: "queries" },
   text: { label: "Note", group: "notes" },
   investigation_subject: { label: "Investigation subject", group: "other" },
   "security.entity": { label: "Entity", group: "other" },
+  "security.entity_analytics_ai_brief": { label: "Entity analytics AI brief", group: "other" },
   screen_context: { label: "Screen context", group: "other" },
   graph: { label: "Graph", group: "other" },
 };
@@ -83,6 +86,70 @@ export function isRemoved(a: ConversationAttachment): boolean {
 export function proposalIdOfAttachment(a: ConversationAttachment): string | undefined {
   const data = getCurrentVersion(a)?.data;
   return (isRecord(data) ? asString(data.proposalId) : undefined) ?? a.origin;
+}
+
+export interface AlertsAttachmentRefs {
+  /** Alert ids the attachment lists itself (`data.alertIds`). */
+  readonly listedIds: readonly string[];
+  /** Workflow tags the attachment references alerts by (`data.tags`). */
+  readonly tags: readonly string[];
+  /**
+   * Alert ids the server resolved for this attachment (from its tags), minus
+   * the listed ones. Undefined when the server resolved none for it.
+   */
+  readonly resolvedIds?: readonly string[];
+}
+
+/**
+ * What a `security.alerts` attachment points at. It can list `alertIds`,
+ * reference alerts by `tags` (which the server resolves into `resolved`), or
+ * both.
+ */
+export function alertsAttachmentRefs(data: unknown, resolved: readonly string[] | undefined): AlertsAttachmentRefs {
+  const d = isRecord(data) ? data : {};
+  const listedIds = asStringArray(d.alertIds ?? d.alert_ids);
+  const listed = new Set(listedIds);
+  return {
+    listedIds,
+    tags: asStringArray(d.tags),
+    resolvedIds: resolved === undefined ? undefined : asStringArray(resolved).filter((id) => !listed.has(id)),
+  };
+}
+
+/** What the view can truthfully say about the alerts behind an attachment's tags. */
+export type TaggedAlertsState =
+  /** The server looked nothing up for this attachment, or loaded none and gave no total. */
+  | { readonly kind: "not_loaded" }
+  /** No alert carries the tags (`total` is 0). */
+  | { readonly kind: "empty" }
+  /** Alerts match but none were loaded (the server's alert budget was spent). */
+  | { readonly kind: "none_loaded"; readonly total: number }
+  /** `total` is set only when more alerts match than were loaded. */
+  | { readonly kind: "loaded"; readonly loaded: number; readonly total?: number };
+
+/**
+ * Combine the alert ids the server resolved from an attachment's tags with the
+ * total number of matches. An empty id list alone never means "no alerts":
+ * only a total of 0 does.
+ */
+export function taggedAlertsState(resolved: readonly string[] | undefined, total: unknown): TaggedAlertsState {
+  const loaded = resolved?.length ?? 0;
+  const known = typeof total === "number" && Number.isFinite(total) && total >= 0 ? total : undefined;
+  if (loaded > 0) return known !== undefined && known > loaded ? { kind: "loaded", loaded, total: known } : { kind: "loaded", loaded };
+  if (known === undefined) return { kind: "not_loaded" };
+  return known === 0 ? { kind: "empty" } : { kind: "none_loaded", total: known };
+}
+
+/** Labels Kibana shows for an Attack Discovery analysis verdict. */
+const VERDICT_LABELS: Record<string, string> = {
+  true_positive: "True positive",
+  false_positive: "False positive",
+  inconclusive: "Inconclusive",
+  failed: "Analysis failed",
+};
+
+export function verdictLabel(verdict: string): string {
+  return ownValue(VERDICT_LABELS, verdict) ?? humanize(verdict);
 }
 
 export interface IocItem {

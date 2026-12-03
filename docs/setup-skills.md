@@ -48,6 +48,7 @@ List all available skills:
 Download the skill zips from the [latest GitHub release](https://github.com/elastic/example-mcp-app-security/releases/latest):
 
 - `alert-triage.zip`
+- `alert-zero.zip`
 - `attack-discovery-triage.zip`
 - `case-management.zip`
 - `detection-rule-management.zip`

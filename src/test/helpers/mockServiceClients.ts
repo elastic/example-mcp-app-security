@@ -112,7 +112,8 @@ export function createMockAlertZeroClient(): AlertZeroClient {
   const client = mockClient<AlertZeroClient>([
     "getInvestigationsCount",
     "getCapabilities",
-    "spaceExists",
+    "getSpace",
+    "getAlertZeroSetting",
     "getProposalsByCategory",
     "getProposal",
     "listProposalsByConversation",
@@ -125,8 +126,9 @@ export function createMockAlertZeroClient(): AlertZeroClient {
     "getRuleById",
     "getRuleByRuleId",
     "searchAlertsByIds",
+    "searchAlertsByTags",
+    "listInvestigations",
   ]);
-  vi.mocked(client.spaceExists).mockResolvedValue(true);
   return client;
 }
 
