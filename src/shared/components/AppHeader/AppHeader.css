@@ -198,6 +198,12 @@
   background: rgba(97, 162, 255, 0.08);
 }
 
+/* Same pill without the trigger button: padded like the trigger. */
+.app-header-space-static {
+  gap: 8px;
+  padding: 4px 10px 4px 4px;
+}
+
 .app-header-space-back {
   flex-shrink: 0;
   padding: 3px 10px;

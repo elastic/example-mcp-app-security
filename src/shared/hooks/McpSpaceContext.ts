@@ -13,12 +13,16 @@ import type { SpaceSummary } from "../spaces.js";
  *
  * Kept separate from `McpAppContext` so stubbed contexts in tests don't need
  * space fields. Without a provider (or when `list-spaces` fails) `spaces` is
- * empty and every space UI stays hidden.
+ * empty and the space picker stays hidden.
  */
 export interface McpSpaceContextValue {
-  /** Space from the cluster config; empty until `list-spaces` resolves. */
+  /** Space from the cluster config; empty until `list-spaces` resolves, and for good when it fails. */
   readonly configured: string;
-  /** Space the view is showing for this session. */
+  /**
+   * Space the view is showing for this session. Set while `configured` is
+   * empty only when `list-spaces` failed and the model rendered the view in
+   * this space.
+   */
   readonly active: string;
   /** Spaces the API key can access. */
   readonly spaces: readonly SpaceSummary[];

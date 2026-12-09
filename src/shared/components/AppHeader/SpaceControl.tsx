@@ -51,7 +51,8 @@ function SpaceAvatar({ space }: { space: SpaceSummary }) {
 /**
  * Kibana space pill for the app header. Lets the analyst view another space
  * for this session and switch back to the configured one. Renders nothing
- * unless the API key can access at least two spaces.
+ * unless the API key can access at least two spaces, except that a view the
+ * model rendered in a space always says which space it is in.
  */
 export function SpaceControl() {
   const { configured, active, spaces, setActiveSpace } = useSpaces();
@@ -59,6 +60,21 @@ export function SpaceControl() {
   const ref = useRef<HTMLDivElement | null>(null);
   const close = useCallback(() => setOpen(false), []);
   useClickOutside(ref, open, close);
+
+  // `list-spaces` failed but the model rendered the view in this space: there is
+  // no list to pick from, no configured space to go back to, and no name but the id.
+  if (!configured && active) {
+    return (
+      <div
+        className="app-header-space app-header-space-viewing app-header-space-static"
+        title={`Viewing the Kibana space ${active}. Other spaces couldn't be listed.`}
+      >
+        <SpaceAvatar space={{ id: active, name: active }} />
+        <span className="app-header-space-label">Viewing</span>
+        <span className="app-header-space-name">{active}</span>
+      </div>
+    );
+  }
 
   if (spaces.length < 2) return null;
 

@@ -69,7 +69,8 @@ export interface McpAppProviderProps {
  * exposes the result via {@link McpSpaceContext} (`useSpaces()`). Every
  * `callServerTool` on the instance is routed through {@link withSpaceArg},
  * so once the analyst picks another space for the session, view calls carry
- * `space` without each call site knowing about it.
+ * `space` without each call site knowing about it. A view the model rendered
+ * with a `space` argument works in that space even when `list-spaces` fails.
  */
 export function McpAppProvider({
   name,
@@ -96,6 +97,8 @@ export function McpAppProvider({
   const switchSeqRef = useRef(0);
   // Space the model passed on the tool call that rendered this view.
   const renderedSpaceRef = useRef("");
+  // `list-spaces` failed, so the configured space will stay unknown.
+  const spaceListUnavailableRef = useRef(false);
   const [viewKey, setViewKey] = useState(0);
 
   useEffect(() => {
@@ -103,7 +106,13 @@ export function McpAppProvider({
     const callServerTool = app.callServerTool.bind(app);
     app.callServerTool = (params, options) =>
       callServerTool(
-        withSpaceArg(params, activeSpaceRef.current, configuredSpaceRef.current),
+        // Until a space is active (`list-spaces` pending or failed), the rendered
+        // space is sent: it is harmless if it turns out to be the configured one.
+        withSpaceArg(
+          params,
+          activeSpaceRef.current || renderedSpaceRef.current,
+          configuredSpaceRef.current,
+        ),
         options,
       );
     appRef.current = app;
@@ -113,6 +122,7 @@ export function McpAppProvider({
     configuredSpaceRef.current = "";
     switchSeqRef.current = 0;
     renderedSpaceRef.current = "";
+    spaceListUnavailableRef.current = false;
     setSpaceList(null);
     setActiveSpaceState("");
     applyTheme(app);
@@ -133,7 +143,10 @@ export function McpAppProvider({
       const requested = params.arguments?.[SPACE_ARG];
       if (typeof requested !== "string" || !isValidSpaceId(requested)) return;
       renderedSpaceRef.current = requested;
-      if (configuredSpaceRef.current) adoptRenderedSpace(requested);
+      // While `list-spaces` is pending, adoption waits for it to settle.
+      if (configuredSpaceRef.current || spaceListUnavailableRef.current) {
+        adoptRenderedSpace(requested);
+      }
     };
 
     app.ontoolresult = (params) => {
@@ -179,19 +192,27 @@ export function McpAppProvider({
       .then(async () => {
         if (cancelled) return;
         setConnected(true);
+        let list: ListSpacesResult | null = null;
         try {
-          const list = parseListSpacesResult(
+          list = parseListSpacesResult(
             await app.callServerTool({ name: LIST_SPACES_TOOL, arguments: {} }),
           );
-          if (cancelled || !list) return;
-          configuredSpaceRef.current = list.configured;
-          activeSpaceRef.current = list.configured;
-          setSpaceList(list);
-          setActiveSpaceState(list.configured);
-          if (renderedSpaceRef.current) adoptRenderedSpace(renderedSpaceRef.current);
         } catch {
-          // Older servers have no `list-spaces`; the space UI stays hidden.
+          // Older servers have no `list-spaces`.
         }
+        if (cancelled) return;
+        if (!list) {
+          // No list to switch between, so the space picker stays hidden. A view
+          // the model rendered in a space still has to work in that space.
+          spaceListUnavailableRef.current = true;
+          if (renderedSpaceRef.current) adoptRenderedSpace(renderedSpaceRef.current);
+          return;
+        }
+        configuredSpaceRef.current = list.configured;
+        activeSpaceRef.current = list.configured;
+        setSpaceList(list);
+        setActiveSpaceState(list.configured);
+        if (renderedSpaceRef.current) adoptRenderedSpace(renderedSpaceRef.current);
       })
       .catch((err) => {
         if (cancelled) return;

@@ -45,6 +45,47 @@ describe("SpaceControl", () => {
     expect(screen.queryByRole("button", { name: /Kibana space/ })).toBeNull();
   });
 
+  describe("when the space list is unavailable", () => {
+    it("says which space a view rendered in a space is in, with nothing to click", () => {
+      const value = renderControl({ configured: "", active: "demo-forensics", spaces: [] });
+      const control = document.querySelector(".app-header-space") as HTMLElement;
+      expect(control).toHaveClass("app-header-space-viewing");
+      expect(control.querySelector(".app-header-space-label")).toHaveTextContent("Viewing");
+      // No display name is known without the list, so the id stands in.
+      expect(control.querySelector(".app-header-space-name")).toHaveTextContent("demo-forensics");
+      expect(control.querySelector(".app-header-space-avatar")).toHaveTextContent("DF");
+      expect(control).toHaveAttribute("title", expect.stringContaining("demo-forensics"));
+
+      expect(screen.queryAllByRole("button")).toEqual([]);
+      expect(screen.queryByRole("listbox")).toBeNull();
+      fireEvent.click(control);
+      expect(screen.queryByRole("listbox")).toBeNull();
+      expect(value.setActiveSpace).not.toHaveBeenCalled();
+    });
+
+    it("renders nothing when the view wasn't rendered in a space", () => {
+      renderControl({ configured: "", active: "", spaces: [] });
+      expect(document.querySelector(".app-header-space")).toBeNull();
+    });
+
+    it("sits right after the brand in AppHeader, like the full control", () => {
+      render(
+        <McpSpaceContext.Provider
+          value={{ configured: "", active: "demo-forensics", spaces: [], setActiveSpace: vi.fn() }}
+        >
+          <AppHeader title="Alert Triage" />
+        </McpSpaceContext.Provider>,
+      );
+      const children = Array.from((document.querySelector(".app-header-left") as HTMLElement).children);
+      expect(children[1]).toHaveClass("app-header-space-static");
+    });
+  });
+
+  it("stays hidden with a single listed space, even when viewing another", () => {
+    renderControl({ spaces: [SPACES[0]], active: "dev" });
+    expect(document.querySelector(".app-header-space")).toBeNull();
+  });
+
   it("shows the active space with its avatar in a pill", () => {
     renderControl();
     const trigger = screen.getByRole("button", { name: "Kibana space: Default" });

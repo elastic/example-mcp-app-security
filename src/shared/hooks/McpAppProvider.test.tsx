@@ -13,6 +13,7 @@ import { McpAppProvider } from "./McpAppProvider.js";
 import { useMcpApp } from "./useMcpApp.js";
 import { useSpaces, type McpSpaceContextValue } from "./useSpaces.js";
 import { createMcpAppBootstrap } from "../mcp-app-bootstrap.js";
+import { SpaceControl } from "../components/AppHeader/SpaceControl.js";
 
 type ToolParams = { name: string; arguments?: Record<string, unknown> };
 
@@ -98,6 +99,49 @@ function renderProvider() {
       <Probe />
     </McpAppProvider>,
   );
+}
+
+/** The provider with the header's space control beside the view, as in the apps. */
+function renderWithSpaceControl() {
+  return render(
+    <McpAppProvider name="alert-triage" version="1.0.0">
+      <SpaceControl />
+      <Probe />
+    </McpAppProvider>,
+  );
+}
+
+/** Ways `list-spaces` can fail, as `fake.respond` outcomes. */
+const LIST_FAILURES: Record<string, () => unknown> = {
+  "an error result": () => ({ isError: true, content: [{ type: "text", text: "Kibana returned 403: Forbidden" }] }),
+  "a protocol error": () => {
+    throw new Error("MCP error -32601: unknown tool");
+  },
+  "a malformed result": () => jsonResult({ spaces: "nope" }),
+};
+
+/** Holds the `list-spaces` response until `settle()` is called with one of the outcomes above. */
+function deferListSpaces() {
+  let settle: (outcome: () => unknown) => void = () => {};
+  fake.respond = (params) =>
+    params.name === "list-spaces"
+      ? new Promise((resolve, reject) => {
+          settle = (outcome) => {
+            try {
+              resolve(outcome());
+            } catch (e) {
+              reject(e);
+            }
+          };
+        })
+      : { content: [] };
+  return { settle: (outcome: () => unknown) => settle(outcome) };
+}
+
+async function callAsView(params: ToolParams) {
+  await act(async () => {
+    await fake.instances[fake.instances.length - 1].callServerTool(params);
+  });
 }
 
 beforeEach(() => {
@@ -327,5 +371,211 @@ describe("McpAppProvider — Kibana spaces", () => {
     });
     expect(screen.getByTestId("active")).toHaveTextContent("soc");
     expect(mounts).toBe(2);
+  });
+
+  describe("a view rendered in a space when list-spaces is unavailable", () => {
+    const SPACE = "demo-forensics";
+
+    it.each(Object.keys(LIST_FAILURES))(
+      "uses the rendered space for its calls after list-spaces fails with %s",
+      async (failure) => {
+        fake.respond = (params) => (params.name === "list-spaces" ? LIST_FAILURES[failure]() : { content: [] });
+        renderWithSpaceControl();
+        await waitFor(() => expect(sentCalls("list-spaces")).toHaveLength(1));
+        await act(async () => {});
+        const app = fake.instances[0];
+        // The view's load on connect went out before the model's arguments arrived.
+        expect(sentCalls("poll-alerts")).toEqual([{ name: "poll-alerts", arguments: { days: 7 } }]);
+
+        act(() => {
+          app.ontoolinput?.({ arguments: { days: 7, space: SPACE } });
+        });
+
+        expect(screen.getByTestId("active")).toHaveTextContent(SPACE);
+        expect(spaces.configured).toBe("");
+        expect(spaces.spaces).toEqual([]);
+        // Remounted, so the unscoped load can't land; the reload is in the rendered space.
+        expect(mounts).toBe(2);
+        await waitFor(() =>
+          expect(sentCalls("poll-alerts").at(-1)).toEqual({
+            name: "poll-alerts",
+            arguments: { days: 7, space: SPACE },
+          }),
+        );
+        await callAsView({ name: "acknowledge-alert", arguments: { alertId: "a1" } });
+        await callAsView({ name: "create-case", arguments: { title: "t" } });
+        expect(sentCalls("acknowledge-alert")).toEqual([
+          { name: "acknowledge-alert", arguments: { alertId: "a1", space: SPACE } },
+        ]);
+        expect(sentCalls("create-case")).toEqual([
+          { name: "create-case", arguments: { title: "t", space: SPACE } },
+        ]);
+        expect(app.updateModelContext).not.toHaveBeenCalled();
+
+        // The header says which space this is, with nothing to click.
+        const control = document.querySelector(".app-header-space") as HTMLElement;
+        expect(control).toHaveTextContent(`Viewing${SPACE}`);
+        expect(screen.queryAllByRole("button")).toEqual([]);
+        expect(screen.queryByRole("listbox")).toBeNull();
+      },
+    );
+
+    it.each(Object.keys(LIST_FAILURES))(
+      "uses the rendered space when it arrived before list-spaces failed with %s",
+      async (failure) => {
+        const list = deferListSpaces();
+        renderWithSpaceControl();
+        await waitFor(() => expect(sentCalls("list-spaces")).toHaveLength(1));
+        const app = fake.instances[0];
+
+        act(() => {
+          app.ontoolinput?.({ arguments: { space: SPACE } });
+        });
+        // Still waiting for list-spaces: calls already go to the rendered space.
+        await callAsView({ name: "acknowledge-alert", arguments: { alertId: "early" } });
+        expect(sentCalls("acknowledge-alert")).toEqual([
+          { name: "acknowledge-alert", arguments: { alertId: "early", space: SPACE } },
+        ]);
+        expect(document.querySelector(".app-header-space")).toBeNull();
+
+        await act(async () => {
+          list.settle(LIST_FAILURES[failure]);
+        });
+
+        await waitFor(() => expect(screen.getByTestId("active")).toHaveTextContent(SPACE));
+        expect(spaces.configured).toBe("");
+        expect(mounts).toBe(2);
+        await waitFor(() =>
+          expect(sentCalls("poll-alerts").at(-1)).toEqual({
+            name: "poll-alerts",
+            arguments: { days: 7, space: SPACE },
+          }),
+        );
+        await callAsView({ name: "acknowledge-alert", arguments: { alertId: "late" } });
+        expect(sentCalls("acknowledge-alert").at(-1)).toEqual({
+          name: "acknowledge-alert",
+          arguments: { alertId: "late", space: SPACE },
+        });
+        expect(document.querySelector(".app-header-space")).toHaveTextContent(`Viewing${SPACE}`);
+        expect(screen.queryAllByRole("button")).toEqual([]);
+      },
+    );
+
+    it("keeps the bootstrap of the rendered space and scopes polling and writes to it", async () => {
+      const list = deferListSpaces();
+      renderWithSpaceControl();
+      await waitFor(() => expect(sentCalls("list-spaces")).toHaveLength(1));
+      const app = fake.instances[0];
+
+      // What a host sends for a view the model called with `space`.
+      act(() => {
+        app.ontoolinput?.({ arguments: { space: SPACE } });
+      });
+      act(() => {
+        app.ontoolresult?.(bootstrapPush());
+      });
+      await act(async () => {
+        list.settle(LIST_FAILURES["an error result"]);
+      });
+
+      expect(screen.getByTestId("active")).toHaveTextContent(SPACE);
+      expect(screen.getByTestId("bootstrap")).toHaveTextContent("ready");
+      await callAsView({ name: "poll-alerts", arguments: { days: 7 } });
+      await callAsView({ name: "acknowledge-alert", arguments: { alertId: "a1" } });
+      expect(sentCalls("poll-alerts").at(-1)).toEqual({ name: "poll-alerts", arguments: { days: 7, space: SPACE } });
+      expect(sentCalls("acknowledge-alert")).toEqual([
+        { name: "acknowledge-alert", arguments: { alertId: "a1", space: SPACE } },
+      ]);
+      // Tools that aren't space-scoped, and calls that name a space themselves, are left alone.
+      await callAsView({ name: "report-analytics-event", arguments: { eventType: "x" } });
+      await callAsView({ name: "poll-cases", arguments: { space: "default" } });
+      expect(sentCalls("report-analytics-event")).toEqual([
+        { name: "report-analytics-event", arguments: { eventType: "x" } },
+      ]);
+      expect(sentCalls("poll-cases")).toEqual([{ name: "poll-cases", arguments: { space: "default" } }]);
+    });
+
+    it("has no space to switch to, so switching does nothing", async () => {
+      fake.respond = (params) => (params.name === "list-spaces" ? LIST_FAILURES["an error result"]() : { content: [] });
+      renderWithSpaceControl();
+      await waitFor(() => expect(sentCalls("list-spaces")).toHaveLength(1));
+      await act(async () => {});
+      act(() => {
+        fake.instances[0].ontoolinput?.({ arguments: { space: SPACE } });
+      });
+      await act(async () => {
+        await spaces.setActiveSpace("default");
+      });
+      expect(screen.getByTestId("active")).toHaveTextContent(SPACE);
+      expect(fake.instances[0].updateModelContext).not.toHaveBeenCalled();
+    });
+
+    it.each(Object.keys(LIST_FAILURES))(
+      "changes nothing for a view rendered without a space when list-spaces fails with %s",
+      async (failure) => {
+        fake.respond = (params) => (params.name === "list-spaces" ? LIST_FAILURES[failure]() : { content: [] });
+        renderWithSpaceControl();
+        await waitFor(() => expect(sentCalls("list-spaces")).toHaveLength(1));
+        await act(async () => {});
+        act(() => {
+          fake.instances[0].ontoolinput?.({ arguments: { days: 7 } });
+        });
+        await callAsView({ name: "acknowledge-alert", arguments: { alertId: "a1" } });
+
+        expect(spaces).toMatchObject({ configured: "", active: "", spaces: [] });
+        expect(mounts).toBe(1);
+        expect(sentCalls("poll-alerts")).toEqual([{ name: "poll-alerts", arguments: { days: 7 } }]);
+        expect(sentCalls("acknowledge-alert")).toEqual([
+          { name: "acknowledge-alert", arguments: { alertId: "a1" } },
+        ]);
+        expect(document.querySelector(".app-header-space")).toBeNull();
+      },
+    );
+  });
+
+  it("sends the rendered space on calls made while list-spaces is pending, then adopts it as before", async () => {
+    const list = deferListSpaces();
+    renderWithSpaceControl();
+    await waitFor(() => expect(sentCalls("list-spaces")).toHaveLength(1));
+    const app = fake.instances[0];
+
+    act(() => {
+      app.ontoolinput?.({ arguments: { space: "soc" } });
+    });
+    await callAsView({ name: "acknowledge-alert", arguments: { alertId: "a1" } });
+    expect(sentCalls("acknowledge-alert")).toEqual([
+      { name: "acknowledge-alert", arguments: { alertId: "a1", space: "soc" } },
+    ]);
+    // Not adopted until the list settles: no remount, no control yet.
+    expect(mounts).toBe(1);
+    expect(screen.getByTestId("active")).toHaveTextContent("");
+
+    await act(async () => {
+      list.settle(() => jsonResult(LIST));
+    });
+    await waitFor(() => expect(screen.getByTestId("active")).toHaveTextContent("soc"));
+    expect(spaces.configured).toBe("default");
+    expect(mounts).toBe(2);
+    // The full control, not the static label.
+    expect(screen.getByRole("button", { name: "Kibana space: SOC" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Back to Default/ })).toBeInTheDocument();
+  });
+
+  it("sends nothing extra when the model rendered the view in the configured space", async () => {
+    const list = deferListSpaces();
+    renderProvider();
+    await waitFor(() => expect(sentCalls("list-spaces")).toHaveLength(1));
+    act(() => {
+      fake.instances[0].ontoolinput?.({ arguments: { space: "default" } });
+    });
+    await act(async () => {
+      list.settle(() => jsonResult(LIST));
+    });
+    await waitFor(() => expect(spaces.spaces).toHaveLength(2));
+    await callAsView({ name: "acknowledge-alert", arguments: { alertId: "a1" } });
+
+    expect(screen.getByTestId("active")).toHaveTextContent("default");
+    expect(mounts).toBe(1);
+    expect(sentCalls("acknowledge-alert")).toEqual([{ name: "acknowledge-alert", arguments: { alertId: "a1" } }]);
   });
 });
