@@ -68,6 +68,7 @@ assess-discovery-confidence
 attach-alert-to-case
 check-existing-sample-data
 cleanup-sample-data
+count-by-space
 create-case
 create-rule
 create-rules-for-scenario
@@ -90,6 +91,7 @@ investigate-entity
 list-ai-connectors
 list-cases
 list-indices
+list-spaces
 manage-cases
 manage-exceptions
 manage-rules
@@ -139,6 +141,8 @@ file on first run and add it as a context field.
 
 The schemas above are closed — no free-form text, no PII, no Kibana
 user identifiers, no alert / case / rule bodies, no ES|QL queries.
+Kibana space IDs are not collected either: a tool call's `space`
+argument and the configured space are not part of any event.
 Adding a new field requires:
 
 1. Extending `McpToolCalledEvent` / `ViewRenderedEvent` in

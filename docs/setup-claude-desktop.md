@@ -12,7 +12,7 @@ Claude Desktop installs the extension and then opens a configuration dialog. Fil
 
 - **Elasticsearch URL**
 - **Elasticsearch API Key** — see [Creating an API key](./setup-local.md#creating-an-api-key)
-- **Kibana URL**
+- **Kibana URL** — the base URL, or one ending in `/s/<id>`. Don't paste the address of a page inside Kibana (e.g. one ending in `/app/security/alerts`): it is accepted, but Kibana calls then fail.
 - **Kibana space** (optional) — ID of the Kibana space that holds your Security data, e.g. `soc`. Leave empty for the `default` space. See [Kibana space](./setup-local.md#kibana-space).
 - **Verify SSL/TLS Certificates** — leave checked for production clusters; uncheck only for trusted self-signed dev clusters. See [TLS verification options](./setup-local.md#tls-verification-options).
 

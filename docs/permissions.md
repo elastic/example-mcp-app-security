@@ -201,6 +201,7 @@ The built-ins eliminate the need to specify per-feature privileges like `feature
 - If using a non-default space, update all index patterns in the companion role
 - The app uses the `spaceId` from your [cluster configuration](setup-local.md#kibana-space) (`default` if unset), or the space picked in the view; the key needs index privileges for that space
 - The other-space counts in the Alert triage and Attack Discovery empty states only include spaces whose indices the key can read
+- A space ID that doesn't exist is not rejected: tools that read Elasticsearch show no data, and tools that call Kibana fail with an error that depends on the API (in our tests: 404, 403 or 500). Check the ID with the `list-spaces` tool
 
 ### "No alerts found" but alerts exist in Kibana
 
@@ -517,6 +518,18 @@ Use this appendix to build custom roles that enable only specific tools.
 | Check existing data | `monitor` | `read` on `.alerts-security.alerts-<space-id>`, `logs-*` | Security (Read) |
 | Generate sample data | `monitor` | `read`, `write` on `logs-*`, `.alerts-security.alerts-<space-id>` and `.internal.alerts-security.alerts-<space-id>-*` | Security (All), Rules and Exceptions (All), Alerts (All) |
 | Cleanup sample data | `monitor` | `read`, `write` on `logs-*`, `.alerts-security.alerts-<space-id>` and `.internal.alerts-security.alerts-<space-id>-*` | Security (All), Rules and Exceptions (All), Alerts (All) |
+
+Sample events are written to the `logs-*-default` data streams whatever the space; only the alerts and rules follow `<space-id>`.
+
+### Spaces
+
+| Operation | Cluster | Index privileges | Kibana features |
+|---|---|---|---|
+| List spaces (`list-spaces`) | — | — | Any Kibana privilege in a space; the result lists only the spaces the key can access |
+| Count alerts by space (`count-by-space`) | — | `read` on `.alerts-security.alerts-*` | — |
+| Count discoveries by space (`count-by-space`) | — | `read` on `.alerts-security.attack.discovery.alerts-*`, `.adhoc.alerts-security.attack.discovery.alerts-*` | — |
+
+`count-by-space` is a single Elasticsearch search, so it follows index privileges, not Kibana space access. It counts only the spaces whose indices the key can read (per-space patterns such as `.alerts-security.alerts-default` limit it to those spaces), and it can count a space the key has no Kibana access to.
 
 ---
 

@@ -22,6 +22,16 @@ rule management dashboard.
 
 The dashboard supports searching rules, viewing details, enabling/disabling, validating queries, and viewing noisy rules.
 
+## Kibana spaces
+
+These tools act in the configured Kibana space unless you pass `space` (a space ID). Call `list-spaces` to see
+the spaces the API key can access and which one is configured. When the user names a space, or the view reports
+that the user switched space, pass the same `space` on every follow-up call until they switch back.
+
+- A rule belongs to one space. A rule ID from one space does not exist in another.
+- `space` does not change which indices an ES|QL query reads. In `threat-hunt` queries, name the space's alert
+  index: `.alerts-security.alerts-<space-id>` (for example `.alerts-security.alerts-default`).
+
 ## Rule Types
 
 | Type | Use case | Example |
@@ -52,7 +62,7 @@ The dashboard supports searching rules, viewing details, enabling/disabling, val
 
 | Data type | Index pattern |
 |-----------|--------------|
-| Alerts | `.alerts-security.alerts-*` |
+| Alerts | `.alerts-security.alerts-<space-id>` (one index per Kibana space, e.g. `.alerts-security.alerts-default`; the `-*` wildcard mixes alerts from every space) |
 | Processes | `logs-endpoint.events.process-*` |
 | Network | `logs-endpoint.events.network-*` |
 | Windows | `logs-windows.*` |

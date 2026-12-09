@@ -60,5 +60,11 @@ Two read-only tools span spaces and always run in the configured space:
 
 Views call `list-spaces` after connecting. When the key can access two or more spaces, the Alert triage, Attack Discovery, Cases, and Detection rules headers show a space control. Switching spaces adds `space` to the view's own tool calls for the rest of the session and calls `app.updateModelContext()` so the model passes the same `space` on follow-up calls. A view rendered by a tool call that passed `space` opens in that space (the provider reads it from `ontoolinput`) and shows "Back to <configured>". Threat Hunt and Sample Data have no space control; they use the space of the call that rendered them, or the configured space.
 
+Not everything follows the space:
+
+- **ES|QL and index tools**: `execute-esql` (and the `query` of `threat-hunt`) runs the query as written, and `list-indices` and `get-mapping` take an index pattern, so they read whatever indices are named, in any space. Entity detail and the investigation graph read alerts from the call's space, but `logs-endpoint.events.*` is not split by space.
+- **Sample data**: alerts and the scenario's detection rules go to the call's space; events go to the shared `logs-*-default` data streams, where rules in any space can read them. Cleanup deletes by the `elastic-security-sample-data` tag from those data streams and from the call's alerts index only, and ignores per-index failures.
+- **Unknown spaces**: a `space` that matches the ID pattern but doesn't exist is not rejected. Elasticsearch reads come back empty; Kibana calls fail with a status that depends on the API.
+
 ### Telemetry
 The MCP App emits a small set of anonymised usage events via `@elastic/ebt`, mirrored to the user's Kibana telemetry opt-in. The shipper is fail-closed: events never leave the process unless Kibana reports `optIn === true`. See [`docs/telemetry.md`](./telemetry.md) for the event catalog and opt-out story.

@@ -38,6 +38,15 @@ Do not try to answer from memory or describe cases without calling the tool firs
 | `update-case` | Updates case status/severity. Params: `caseId`, `version`, `status`, `severity` |
 | `add-case-comment` | Adds investigation notes. Params: `caseId`, `comment` |
 
+## Kibana spaces
+
+These tools act in the configured Kibana space unless you pass `space` (a space ID). Call `list-spaces` to see
+the spaces the API key can access and which one is configured. When the user names a space, or the view reports
+that the user switched space, pass the same `space` on every follow-up call until they switch back.
+
+A case belongs to one space. Use the same `space` for `create-case`, `attach-alert-to-case`, `update-case` and
+`add-case-comment`, and attach only alerts from that space.
+
 ## Creating Cases
 
 When the user asks you to create a case, call `create-case` directly — do NOT tell them to use the dashboard UI.
