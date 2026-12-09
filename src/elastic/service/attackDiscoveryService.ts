@@ -16,7 +16,11 @@ import type {
   GenerationResult,
   TriagedDiscovery,
 } from "../client/attackDiscoveryClient.js";
-import { spaceIndices } from "../shared/space-context.js";
+import {
+  isMissingIndexError,
+  spaceIndices,
+  type ByIdWriteResult,
+} from "../shared/space-context.js";
 
 interface AttackDiscoveryServiceOptions {
   readonly attackDiscoveryClient: AttackDiscoveryClient;
@@ -368,16 +372,23 @@ export class AttackDiscoveryService {
    * adhoc indices. Per-index failures are swallowed so a missing index does
    * not abort the operation; the returned `updated` count is the sum across
    * indices that did respond.
+   *
+   * Only the call's space is updated, so an id from another space changes
+   * nothing: `notFound` then names the ids that aren't in this space. When
+   * nothing was updated and an index failed for another reason than not
+   * existing, that failure is thrown rather than read as "not found".
    */
   async acknowledgeDiscoveries(
     discoveryIds: string[]
-  ): Promise<{ updated: number }> {
+  ): Promise<ByIdWriteResult> {
     let totalUpdated = 0;
-
-    for (const index of [
+    let failure: unknown;
+    const indices = [
       spaceIndices.attackDiscovery(),
       spaceIndices.adhocAttackDiscovery(),
-    ]) {
+    ];
+
+    for (const index of indices) {
       try {
         const result =
           await this.options.attackDiscoveryClient.acknowledgeOnIndex(index, {
@@ -389,12 +400,28 @@ export class AttackDiscoveryService {
             },
           });
         totalUpdated += result.updated || 0;
-      } catch {
+      } catch (e) {
         // index may not exist
+        if (!isMissingIndexError(e)) failure ??= e;
       }
     }
 
-    return { updated: totalUpdated };
+    const ids = [...new Set(discoveryIds)];
+    if (totalUpdated >= ids.length) return { updated: totalUpdated };
+    if (totalUpdated === 0) {
+      if (failure !== undefined) throw failure;
+      return { updated: 0, notFound: ids };
+    }
+    let notFound: string[] | undefined;
+    try {
+      const found = new Set(
+        await this.options.attackDiscoveryClient.findExistingIds(indices, ids)
+      );
+      notFound = ids.filter((id) => !found.has(id));
+    } catch {
+      // which ids are missing stays unknown; the count still says some are
+    }
+    return { updated: totalUpdated, ...(notFound ? { notFound } : {}) };
   }
 
   async getDiscoveryDetail(

@@ -10,6 +10,7 @@ import fs from "fs";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
 import { registerAttackDiscoveryTools } from "./attack-discovery.js";
+import { createSpaceScopedServer } from "./space-scoped-server.js";
 import {
   createMockMcpServer,
   parseBootstrapToolText,
@@ -494,6 +495,55 @@ describe("registerAttackDiscoveryTools", () => {
         attackDiscoveryService.acknowledgeDiscoveries
       ).toHaveBeenCalledWith(["d-1", "d-2", "d-3"]);
       expect(parseToolText(out)).toEqual({ updated: 3 });
+    });
+
+    it("fails, naming the discovery and the space, when nothing was updated", async () => {
+      vi.mocked(attackDiscoveryService.acknowledgeDiscoveries).mockResolvedValueOnce({
+        updated: 0,
+        notFound: ["d-1"],
+      });
+
+      await expect(server.tool("acknowledge-discoveries").callback({ discoveryIds: ["d-1"] })).rejects.toThrow(
+        'No attack discovery with id "d-1" was found in Kibana space "default", so nothing was acknowledged. ' +
+          "If the attack discovery is in another space, pass that space."
+      );
+    });
+
+    it("names the per-call space, and the configured one when the call passes none", async () => {
+      vi.mocked(attackDiscoveryService.acknowledgeDiscoveries).mockResolvedValue({ updated: 0 });
+      const scoped = createMockMcpServer();
+      registerAttackDiscoveryTools(createSpaceScopedServer(scoped as unknown as McpServer, "ops"), {
+        attackDiscoveryService,
+        casesService,
+        analytics,
+      });
+      const tool = scoped.tool("acknowledge-discoveries");
+
+      await expect(tool.callback({ discoveryIds: ["d-1", "d-2"], space: "soc" })).rejects.toThrow(
+        'None of the 2 attack discoveries (ids "d-1", "d-2") were found in Kibana space "soc", so nothing was acknowledged.'
+      );
+      await expect(tool.callback({ discoveryIds: ["d-1"] })).rejects.toThrow(
+        'No attack discovery with id "d-1" was found in Kibana space "ops"'
+      );
+    });
+
+    it("reports how many were acknowledged and which ids weren't found", async () => {
+      vi.mocked(attackDiscoveryService.acknowledgeDiscoveries).mockResolvedValueOnce({
+        updated: 1,
+        notFound: ["d-2", "d-3"],
+      });
+
+      const out = await server
+        .tool("acknowledge-discoveries")
+        .callback({ discoveryIds: ["d-1", "d-2", "d-3"] });
+
+      expect(parseToolText(out)).toEqual({
+        updated: 1,
+        notFound: ["d-2", "d-3"],
+        message:
+          'Acknowledged 1 of 3 attack discoveries in Kibana space "default". Not found there: "d-2", "d-3". ' +
+          "If the missing attack discoveries are in another space, pass that space.",
+      });
     });
   });
 

@@ -426,6 +426,89 @@ describe("AlertsService", () => {
       expect(body.script.params).toEqual({ status: "open" });
     });
 
+    it("acknowledgeAlert returns the count, so a caller can tell that nothing was updated", async () => {
+      const alertsClient = createMockAlertsClient();
+      vi.mocked(alertsClient.updateAlertsByQuery)
+        .mockResolvedValueOnce({ updated: 1 })
+        .mockResolvedValueOnce({ updated: 0 });
+      const service = new AlertsService({ alertsClient });
+
+      await expect(service.acknowledgeAlert("a1")).resolves.toEqual({ updated: 1 });
+      await expect(service.acknowledgeAlert("elsewhere")).resolves.toEqual({ updated: 0, notFound: ["elsewhere"] });
+      expect(alertsClient.searchAlerts).not.toHaveBeenCalled();
+    });
+
+    it("names every id as not found, without a lookup, when nothing was updated", async () => {
+      const alertsClient = createMockAlertsClient();
+      vi.mocked(alertsClient.updateAlertsByQuery).mockResolvedValueOnce({ updated: 0 });
+      const service = new AlertsService({ alertsClient });
+
+      const out = await service.setAlertWorkflowStatus(["a", "b", "a"], "open");
+
+      expect(out).toEqual({ updated: 0, notFound: ["a", "b"] });
+      expect(alertsClient.searchAlerts).not.toHaveBeenCalled();
+    });
+
+    it("looks up which ids aren't in the space when only some were updated", async () => {
+      const alertsClient = createMockAlertsClient();
+      vi.mocked(alertsClient.updateAlertsByQuery).mockResolvedValueOnce({ updated: 2 });
+      vi.mocked(alertsClient.searchAlerts).mockResolvedValueOnce({
+        hits: { total: { value: 2 }, hits: [{ _id: "a" }, { _id: "c" }] as SecurityAlert[] },
+      });
+      const service = new AlertsService({ alertsClient });
+
+      const out = await service.acknowledgeAlerts(["a", "b", "c"]);
+
+      expect(out).toEqual({ updated: 2, notFound: ["b"] });
+      expect(alertsClient.searchAlerts).toHaveBeenCalledExactlyOnceWith({
+        size: 3,
+        _source: false,
+        query: { ids: { values: ["a", "b", "c"] } },
+      });
+    });
+
+    it("returns the count alone when the lookup of missing ids fails", async () => {
+      const alertsClient = createMockAlertsClient();
+      vi.mocked(alertsClient.updateAlertsByQuery).mockResolvedValueOnce({ updated: 2 });
+      vi.mocked(alertsClient.searchAlerts).mockRejectedValueOnce(new Error("es down"));
+      const service = new AlertsService({ alertsClient });
+
+      await expect(service.acknowledgeAlerts(["a", "b", "c"])).resolves.toEqual({ updated: 2 });
+    });
+
+    it("doesn't look anything up when every id was updated, counting a repeated id once", async () => {
+      const alertsClient = createMockAlertsClient();
+      vi.mocked(alertsClient.updateAlertsByQuery).mockResolvedValueOnce({ updated: 2 });
+      const service = new AlertsService({ alertsClient });
+
+      await expect(service.acknowledgeAlerts(["a", "b", "a"])).resolves.toEqual({ updated: 2 });
+      expect(alertsClient.searchAlerts).not.toHaveBeenCalled();
+    });
+
+    it("reads a space with no alerts index as holding none of the alerts", async () => {
+      const alertsClient = createMockAlertsClient();
+      vi.mocked(alertsClient.updateAlertsByQuery).mockRejectedValueOnce(
+        new Error(
+          'Elasticsearch [primary] 404: {"error":{"type":"index_not_found_exception","reason":"no such index [.alerts-security.alerts-soc]"},"status":404}'
+        )
+      );
+      const service = new AlertsService({ alertsClient });
+
+      await expect(service.acknowledgeAlert("a1")).resolves.toEqual({ updated: 0, notFound: ["a1"] });
+    });
+
+    it.each([
+      'Elasticsearch [primary] 403: {"error":{"type":"security_exception"}}',
+      'Elasticsearch [primary] 404: {"error":{"type":"resource_not_found_exception"}}',
+      "Elasticsearch [primary] network: socket hang up",
+    ])("rethrows any other update failure (%s)", async (message) => {
+      const alertsClient = createMockAlertsClient();
+      vi.mocked(alertsClient.updateAlertsByQuery).mockRejectedValueOnce(new Error(message));
+      const service = new AlertsService({ alertsClient });
+
+      await expect(service.acknowledgeAlert("a1")).rejects.toThrow(message);
+    });
+
     it("setAlertWorkflowStatus short-circuits on an empty id list", async () => {
       const alertsClient = createMockAlertsClient();
       const service = new AlertsService({ alertsClient });

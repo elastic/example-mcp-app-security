@@ -35,6 +35,27 @@ export const MISSING_INDEX_IS_EMPTY: { params: Record<string, string> } = {
   params: { ignore_unavailable: "true", allow_no_indices: "true" },
 };
 
+/**
+ * A request Elasticsearch refused because the space index doesn't exist: for
+ * a write, the space holds nothing to change.
+ */
+export function isMissingIndexError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /^Elasticsearch \[[^\]]*\] 404: /.test(message) && message.includes("index_not_found_exception");
+}
+
+/**
+ * Outcome of a write addressed by document id in the call's space. An id that
+ * lives in another space matches nothing here, which Elasticsearch reports as
+ * a successful update of zero documents.
+ */
+export interface ByIdWriteResult {
+  /** Documents changed, as reported by Elasticsearch. */
+  readonly updated: number;
+  /** Requested ids that match no document in the space. Set only when fewer documents changed than were asked for, and it is known which. */
+  readonly notFound?: readonly string[];
+}
+
 /** Security Solution indices, which Kibana suffixes with the space ID. */
 export const spaceIndices = {
   alerts: (spaceId: string = currentSpaceId()): string =>

@@ -44,6 +44,7 @@ export function createMockAttackDiscoveryClient(): AttackDiscoveryClient {
   return mockClient<AttackDiscoveryClient>([
     "runEsql",
     "acknowledgeOnIndex",
+    "findExistingIds",
     "generate",
     "listConnectors",
     "findAnonymizationFields",

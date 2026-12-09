@@ -76,6 +76,22 @@ const DEFAULT_LIMIT_NUM = Number.parseInt(DEFAULT_LIMIT, 10);
 const isLimitKey = (v: string): v is LimitKey =>
   LIMIT_OPTIONS.some((o) => o.value === v);
 
+/**
+ * The server's message when a tool call came back as an MCP error result
+ * (`isError: true`, plain text content), else null. `callServerTool` resolves
+ * on an error result, so a write has to be checked before it is shown as done.
+ */
+function toolErrorMessage(result: unknown): string | null {
+  if (!result || typeof result !== "object" || !(result as { isError?: unknown }).isError) return null;
+  return extractCallResult(result) || "The server returned an error without a message.";
+}
+
+/** `<what>: <why>` for a call that was rejected, or `<what>.` when the rejection says nothing. */
+function rejectionText(what: string, e: unknown): string {
+  const why = e instanceof Error ? e.message.trim() : typeof e === "string" ? e.trim() : "";
+  return why ? `${what}: ${why}` : `${what}.`;
+}
+
 export function App() {
   return (
     <ToastProvider>
@@ -327,7 +343,13 @@ export function AppContent() {
     const wasSelected = selectedAlert?._id === alertId;
 
     try {
-      await app.callServerTool({ name: "acknowledge-alert", arguments: { alertId } });
+      const result = await app.callServerTool({ name: "acknowledge-alert", arguments: { alertId } });
+      // Nothing was acknowledged (e.g. the alert is not in this space): the alert stays listed.
+      const failure = toolErrorMessage(result);
+      if (failure) {
+        toast.show({ message: failure, tone: "danger" });
+        return;
+      }
       setSummary((prev) => prev ? { ...prev, total: prev.total - 1, alerts: prev.alerts.filter((a) => a._id !== alertId) } : prev);
       if (wasSelected) setSelectedAlert(null);
 
@@ -339,7 +361,13 @@ export function AppContent() {
           const liveApp = getApp();
           if (!liveApp) return;
           try {
-            await liveApp.callServerTool({ name: "unacknowledge-alert", arguments: { alertId } });
+            const undone = await liveApp.callServerTool({ name: "unacknowledge-alert", arguments: { alertId } });
+            // Nothing was reopened, so the alert is not put back in the list.
+            const undoFailure = toolErrorMessage(undone);
+            if (undoFailure) {
+              toast.show({ message: undoFailure, tone: "danger" });
+              return;
+            }
             setSummary((prev) => {
               if (!prev) return prev;
               const next = [...prev.alerts];
@@ -351,13 +379,13 @@ export function AppContent() {
             toast.show({ message: "Alert restored", tone: "info", durationMs: 4000 });
           } catch (err) {
             console.error("Failed to undo acknowledge:", err);
-            toast.show({ message: "Couldn't undo — see console.", tone: "danger" });
+            toast.show({ message: rejectionText("Couldn't undo", err), tone: "danger" });
           }
         },
       });
     } catch (e) {
       console.error("Failed to acknowledge alert:", e);
-      toast.show({ message: "Couldn't acknowledge alert.", tone: "danger" });
+      toast.show({ message: rejectionText("Couldn't acknowledge alert", e), tone: "danger" });
     }
   }, [getApp, selectedAlert, summary, toast]);
 

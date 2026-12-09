@@ -47,6 +47,22 @@ describe("AttackDiscoveryClient", () => {
     );
   });
 
+  it("findExistingIds searches the indices for the ids, id only, treating a missing index as empty", async () => {
+    const esClient = createMockEsClient();
+    const kibanaClient = createMockKibanaClient();
+    esClient.post.mockResolvedValueOnce(dataEnvelope({ hits: { hits: [{ _id: "d1" }, { _id: "d3" }] } }));
+
+    const client = new AttackDiscoveryClient({ esClient, kibanaClient });
+    const out = await client.findExistingIds([".idx-a", ".idx-b"], ["d1", "d2", "d3"]);
+
+    expect(esClient.post).toHaveBeenCalledWith(
+      "/.idx-a,.idx-b/_search",
+      { size: 3, _source: false, query: { ids: { values: ["d1", "d2", "d3"] } } },
+      { params: { ignore_unavailable: "true", allow_no_indices: "true" } }
+    );
+    expect(out).toEqual(["d1", "d3"]);
+  });
+
   it("generate POSTs to the Kibana attack_discovery generate endpoint", async () => {
     const esClient = createMockEsClient();
     const kibanaClient = createMockKibanaClient();

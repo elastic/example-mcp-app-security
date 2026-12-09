@@ -215,6 +215,79 @@ describe("Kibana spaces (in-process Client + Server)", () => {
     );
   });
 
+  describe("a by-id write for an id that isn't in the call's space", () => {
+    const UPDATE_IN = (space: string): string => `/.alerts-security.alerts-${space}/_update_by_query`;
+
+    it("acknowledge-alert returns an error naming the alert and the space, per call and configured", async () => {
+      mockAxios.onPost(/\/_update_by_query$/, { data: { updated: 0 } });
+      const harness = await connectInProcess(
+        createServer({
+          analytics: noopAnalyticsClient,
+          credentialClient: credentialClientInSpace("ops"),
+        })
+      );
+      try {
+        const perCall = await harness.client.callTool({
+          name: "acknowledge-alert",
+          arguments: { alertId: "a1", [SPACE_ARG]: "soc" },
+        });
+        const configured = await harness.client.callTool({
+          name: "acknowledge-alert",
+          arguments: { alertId: "a1" },
+        });
+
+        expect(perCall.isError).toBe(true);
+        expect(textOf(perCall)).toBe(
+          'No alert with id "a1" was found in Kibana space "soc", so nothing was acknowledged. ' +
+            "If the alert is in another space, pass that space."
+        );
+        expect(configured.isError).toBe(true);
+        expect(textOf(configured)).toContain('No alert with id "a1" was found in Kibana space "ops"');
+        expect(mockAxios.history().map((r) => r.url)).toEqual([UPDATE_IN("soc"), UPDATE_IN("ops")]);
+      } finally {
+        await harness.close();
+      }
+    });
+
+    it("acknowledge-alert reports the same for a space Kibana hasn't created an alerts index in", async () => {
+      mockAxios.onPost(UPDATE_IN("soc"), {
+        status: 404,
+        data: {
+          error: { type: "index_not_found_exception", reason: "no such index [.alerts-security.alerts-soc]" },
+          status: 404,
+        },
+      });
+      const harness = await connectInProcess(createServer({ analytics: noopAnalyticsClient }));
+      try {
+        const result = await harness.client.callTool({
+          name: "acknowledge-alert",
+          arguments: { alertId: "a1", [SPACE_ARG]: "soc" },
+        });
+
+        expect(result.isError).toBe(true);
+        expect(textOf(result)).toContain('No alert with id "a1" was found in Kibana space "soc"');
+      } finally {
+        await harness.close();
+      }
+    });
+
+    it("acknowledge-alert still succeeds when the alert is in the space", async () => {
+      mockAxios.onPost(UPDATE_IN("soc"), { data: { updated: 1 } });
+      const harness = await connectInProcess(createServer({ analytics: noopAnalyticsClient }));
+      try {
+        const result = await harness.client.callTool({
+          name: "acknowledge-alert",
+          arguments: { alertId: "a1", [SPACE_ARG]: "soc" },
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(JSON.parse(textOf(result))).toEqual({ success: true, alertId: "a1" });
+      } finally {
+        await harness.close();
+      }
+    });
+  });
+
   describe("space discovery tools", () => {
     it("list-spaces returns the accessible spaces and the configured space", async () => {
       mockAxios.onGet(SPACES_PATH, {

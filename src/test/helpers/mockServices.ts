@@ -36,6 +36,7 @@ export function createMockAlertsService(): AlertsService {
     "getAlertContext",
     "acknowledgeAlert",
     "acknowledgeAlerts",
+    "setAlertWorkflowStatus",
   ]);
 }
 

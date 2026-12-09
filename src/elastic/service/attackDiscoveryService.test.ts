@@ -145,6 +145,73 @@ describe("AttackDiscoveryService", () => {
 
       expect(out).toEqual({ updated: 2 });
     });
+
+    const MISSING_INDEX = new Error(
+      'Elasticsearch [primary] 404: {"error":{"type":"index_not_found_exception","reason":"no such index"},"status":404}'
+    );
+
+    it("names every id as not found when neither index updated anything", async () => {
+      const attackDiscoveryClient = createMockAttackDiscoveryClient();
+      vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+        .mockResolvedValueOnce({ updated: 0 })
+        .mockRejectedValueOnce(MISSING_INDEX);
+
+      const service = new AttackDiscoveryService({ attackDiscoveryClient });
+      const out = await service.acknowledgeDiscoveries(["d1", "d2", "d1"]);
+
+      expect(out).toEqual({ updated: 0, notFound: ["d1", "d2"] });
+      expect(attackDiscoveryClient.findExistingIds).not.toHaveBeenCalled();
+    });
+
+    it("reads a space with neither index as holding none of the discoveries", async () => {
+      const attackDiscoveryClient = createMockAttackDiscoveryClient();
+      vi.mocked(attackDiscoveryClient.acknowledgeOnIndex).mockRejectedValue(MISSING_INDEX);
+
+      const service = new AttackDiscoveryService({ attackDiscoveryClient });
+
+      await expect(service.acknowledgeDiscoveries(["d1"])).resolves.toEqual({ updated: 0, notFound: ["d1"] });
+    });
+
+    it("throws the failure, rather than calling the ids not found, when nothing was updated because an index failed", async () => {
+      const attackDiscoveryClient = createMockAttackDiscoveryClient();
+      const forbidden = new Error('Elasticsearch [primary] 403: {"error":{"type":"security_exception"}}');
+      vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+        .mockRejectedValueOnce(forbidden)
+        .mockRejectedValueOnce(MISSING_INDEX);
+
+      const service = new AttackDiscoveryService({ attackDiscoveryClient });
+
+      await expect(service.acknowledgeDiscoveries(["d1"])).rejects.toBe(forbidden);
+    });
+
+    it("looks up which ids aren't in the space when only some were updated", async () => {
+      const attackDiscoveryClient = createMockAttackDiscoveryClient();
+      vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+        .mockResolvedValueOnce({ updated: 1 })
+        .mockResolvedValueOnce({ updated: 1 });
+      vi.mocked(attackDiscoveryClient.findExistingIds).mockResolvedValueOnce(["d1", "d3"]);
+
+      const service = new AttackDiscoveryService({ attackDiscoveryClient });
+      const out = await service.acknowledgeDiscoveries(["d1", "d2", "d3"]);
+
+      expect(out).toEqual({ updated: 2, notFound: ["d2"] });
+      expect(attackDiscoveryClient.findExistingIds).toHaveBeenCalledExactlyOnceWith(
+        [SCHEDULED_INDEX, ADHOC_INDEX],
+        ["d1", "d2", "d3"]
+      );
+    });
+
+    it("returns the count alone when the lookup of missing ids fails", async () => {
+      const attackDiscoveryClient = createMockAttackDiscoveryClient();
+      vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+        .mockResolvedValueOnce({ updated: 1 })
+        .mockResolvedValueOnce({ updated: 0 });
+      vi.mocked(attackDiscoveryClient.findExistingIds).mockRejectedValueOnce(new Error("es down"));
+
+      const service = new AttackDiscoveryService({ attackDiscoveryClient });
+
+      await expect(service.acknowledgeDiscoveries(["d1", "d2"])).resolves.toEqual({ updated: 1 });
+    });
   });
 
   describe("assessConfidence", () => {
