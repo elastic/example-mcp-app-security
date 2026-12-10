@@ -212,6 +212,116 @@ describe("AttackDiscoveryService", () => {
 
       await expect(service.acknowledgeDiscoveries(["d1", "d2"])).resolves.toEqual({ updated: 1 });
     });
+
+    describe("when one index updates and the other fails for a reason other than not existing", () => {
+      const esError = (status: number | "network", body: unknown): Error =>
+        new Error(`Elasticsearch [primary] ${status}: ${typeof body === "string" ? body : JSON.stringify(body)}`);
+      const FORBIDDEN = esError(403, {
+        error: {
+          root_cause: [{ type: "security_exception", reason: "action [indices:data/write/update/byquery] is unauthorized" }],
+          type: "security_exception",
+          reason: "action [indices:data/write/update/byquery] is unauthorized",
+        },
+        status: 403,
+      });
+
+      it("returns the count and the failure, without looking up or naming ids as not found", async () => {
+        const attackDiscoveryClient = createMockAttackDiscoveryClient();
+        vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+          .mockResolvedValueOnce({ updated: 1 })
+          .mockRejectedValueOnce(FORBIDDEN);
+        // The id that wasn't updated is in the index that refused the write, so a lookup would find both.
+        vi.mocked(attackDiscoveryClient.findExistingIds).mockResolvedValue(["d1", "d2"]);
+
+        const service = new AttackDiscoveryService({ attackDiscoveryClient });
+        const out = await service.acknowledgeDiscoveries(["d1", "d2"]);
+
+        expect(out).toEqual({
+          updated: 1,
+          failure: "Elasticsearch answered 403 (action [indices:data/write/update/byquery] is unauthorized)",
+        });
+        expect(out).not.toHaveProperty("notFound");
+        expect(attackDiscoveryClient.findExistingIds).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        [
+          "a 409",
+          esError(409, { error: { type: "version_conflict_engine_exception", reason: "version conflict, required seqNo [5]" }, status: 409 }),
+          "Elasticsearch answered 409 (version conflict, required seqNo [5])",
+        ],
+        [
+          "a 503",
+          esError(503, { error: { type: "unavailable_shards_exception", reason: "primary shard is not active." }, status: 503 }),
+          "Elasticsearch answered 503 (primary shard is not active)",
+        ],
+        ["a 502 from a proxy", esError(502, "<html><body><h1>502 Bad Gateway</h1></body></html>"), "Elasticsearch answered 502"],
+        ["a 500 with no reason", esError(500, {}), "Elasticsearch answered 500"],
+        ["a network failure", esError("network", JSON.stringify("socket hang up")), "Elasticsearch couldn't be reached (socket hang up)"],
+        ["an error that isn't Elasticsearch's", new TypeError("boom"), "boom"],
+      ])("gives a short, plain reason for %s", async (_case, error, failure) => {
+        const attackDiscoveryClient = createMockAttackDiscoveryClient();
+        vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+          .mockResolvedValueOnce({ updated: 1 })
+          .mockRejectedValueOnce(error);
+
+        const service = new AttackDiscoveryService({ attackDiscoveryClient });
+
+        await expect(service.acknowledgeDiscoveries(["d1", "d2"])).resolves.toEqual({ updated: 1, failure });
+        expect(attackDiscoveryClient.findExistingIds).not.toHaveBeenCalled();
+      });
+
+      it("caps a long reason", async () => {
+        const attackDiscoveryClient = createMockAttackDiscoveryClient();
+        vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+          .mockResolvedValueOnce({ updated: 1 })
+          .mockRejectedValueOnce(esError(500, { error: { reason: "x".repeat(5_000) } }));
+
+        const service = new AttackDiscoveryService({ attackDiscoveryClient });
+        const out = await service.acknowledgeDiscoveries(["d1", "d2"]);
+
+        expect(out.failure).toBe(`Elasticsearch answered 500 (${"x".repeat(200)}…)`);
+      });
+
+      it("does the same when the first index fails and the second updates", async () => {
+        const attackDiscoveryClient = createMockAttackDiscoveryClient();
+        vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+          .mockRejectedValueOnce(FORBIDDEN)
+          .mockResolvedValueOnce({ updated: 2 });
+
+        const service = new AttackDiscoveryService({ attackDiscoveryClient });
+        const out = await service.acknowledgeDiscoveries(["d1", "d2", "d3"]);
+
+        expect(out).toEqual({
+          updated: 2,
+          failure: "Elasticsearch answered 403 (action [indices:data/write/update/byquery] is unauthorized)",
+        });
+        expect(attackDiscoveryClient.findExistingIds).not.toHaveBeenCalled();
+      });
+
+      it("is plain success when the index that answered updated every id", async () => {
+        const attackDiscoveryClient = createMockAttackDiscoveryClient();
+        vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+          .mockResolvedValueOnce({ updated: 2 })
+          .mockRejectedValueOnce(FORBIDDEN);
+
+        const service = new AttackDiscoveryService({ attackDiscoveryClient });
+
+        await expect(service.acknowledgeDiscoveries(["d1", "d2"])).resolves.toEqual({ updated: 2 });
+      });
+
+      it("still looks up the missing ids when the other index merely doesn't exist", async () => {
+        const attackDiscoveryClient = createMockAttackDiscoveryClient();
+        vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+          .mockResolvedValueOnce({ updated: 1 })
+          .mockRejectedValueOnce(MISSING_INDEX);
+        vi.mocked(attackDiscoveryClient.findExistingIds).mockResolvedValueOnce(["d1"]);
+
+        const service = new AttackDiscoveryService({ attackDiscoveryClient });
+
+        await expect(service.acknowledgeDiscoveries(["d1", "d2"])).resolves.toEqual({ updated: 1, notFound: ["d2"] });
+      });
+    });
   });
 
   describe("assessConfidence", () => {

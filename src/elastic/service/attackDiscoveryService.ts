@@ -17,6 +17,7 @@ import type {
   TriagedDiscovery,
 } from "../client/attackDiscoveryClient.js";
 import {
+  describeEsFailure,
   isMissingIndexError,
   spaceIndices,
   type ByIdWriteResult,
@@ -376,7 +377,10 @@ export class AttackDiscoveryService {
    * Only the call's space is updated, so an id from another space changes
    * nothing: `notFound` then names the ids that aren't in this space. When
    * nothing was updated and an index failed for another reason than not
-   * existing, that failure is thrown rather than read as "not found".
+   * existing, that failure is thrown rather than read as "not found". When
+   * only some were updated and an index failed that way, the ids left over
+   * may be in the index that failed, so they are not looked up or called not
+   * found: the result carries the count and the `failure`.
    */
   async acknowledgeDiscoveries(
     discoveryIds: string[]
@@ -411,6 +415,9 @@ export class AttackDiscoveryService {
     if (totalUpdated === 0) {
       if (failure !== undefined) throw failure;
       return { updated: 0, notFound: ids };
+    }
+    if (failure !== undefined) {
+      return { updated: totalUpdated, failure: describeEsFailure(failure) };
     }
     let notFound: string[] | undefined;
     try {

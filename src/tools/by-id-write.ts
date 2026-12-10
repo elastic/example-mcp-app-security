@@ -21,7 +21,10 @@ export interface ByIdWriteWording {
   readonly done: string;
 }
 
-/** Added to the result of a write that changed only some of the ids it was given. */
+/**
+ * Added to the result of a write that changed only some of the ids it was
+ * given. `notFound` is set only when it is known which ids aren't in the space.
+ */
 export interface PartialByIdWrite {
   readonly notFound?: readonly string[];
   readonly message: string;
@@ -39,7 +42,8 @@ function listIds(ids: readonly string[]): string {
  *
  * Throws (the caller gets an error result) when nothing was changed. Returns
  * what to add to the result when only some ids were changed, and `undefined`
- * when all of them were.
+ * when all of them were. Whether all were is read from the count alone: an
+ * empty `notFound` doesn't make a short count a success.
  */
 export function checkByIdWrite(
   ids: readonly string[],
@@ -47,12 +51,14 @@ export function checkByIdWrite(
   { one, many, done }: ByIdWriteWording,
 ): PartialByIdWrite | undefined {
   const requested = [...new Set(ids)];
-  const notFound = result.updated === 0 ? requested : result.notFound;
-  const missing = notFound?.length ?? requested.length - result.updated;
+  const missing = requested.length - result.updated;
   if (missing <= 0) return undefined;
 
   const space = currentSpaceId();
   if (result.updated === 0) {
+    if (result.failure) {
+      throw new Error(`Nothing was ${done} in Kibana space "${space}": ${result.failure}.`);
+    }
     throw new Error(
       requested.length === 1
         ? `No ${one} with id ${JSON.stringify(requested[0])} was found in Kibana space "${space}", ` +
@@ -61,14 +67,26 @@ export function checkByIdWrite(
             `so nothing was ${done}. If the ${many} are in another space, pass that space.`,
     );
   }
+  const summary =
+    `${done.charAt(0).toUpperCase()}${done.slice(1)} ${result.updated} of ${requested.length} ${many} ` +
+    `in Kibana space "${space}".`;
+  // The rest failed to update: nothing says they are missing, here or elsewhere.
+  if (result.failure) {
+    return { message: `${summary} The rest could not be updated: ${result.failure}.` };
+  }
+  const { notFound } = result;
+  // Every id is in the space, yet fewer were changed than asked for.
+  if (notFound?.length === 0) {
+    return {
+      message: `${summary} ${missing} ${missing === 1 ? "was" : "were"} found there but not updated; try again.`,
+    };
+  }
   const which = notFound
     ? `Not found there: ${listIds(notFound)}.`
     : `${missing} ${missing === 1 ? "was" : "were"} not found there.`;
+  const missingOnes = (notFound?.length ?? missing) === 1 ? `${one} is` : `${many} are`;
   return {
     ...(notFound ? { notFound } : {}),
-    message:
-      `${done.charAt(0).toUpperCase()}${done.slice(1)} ${result.updated} of ${requested.length} ${many} ` +
-      `in Kibana space "${space}". ${which} ` +
-      `If the missing ${missing === 1 ? `${one} is` : `${many} are`} in another space, pass that space.`,
+    message: `${summary} ${which} If the missing ${missingOnes} in another space, pass that space.`,
   };
 }

@@ -21,15 +21,16 @@ import {
   createMockAttackDiscoveryService,
   createMockCasesService,
 } from "../test/helpers/mockServices.js";
+import { createMockAttackDiscoveryClient } from "../test/helpers/mockServiceClients.js";
 import { createMockAnalyticsClient } from "../test/helpers/mockAnalytics.js";
 import type { AnalyticsClient } from "../elastic/analytics/index.js";
 import type {
   AttackDiscovery,
   TriagedDiscovery,
 } from "../elastic/client/index.js";
-import type {
+import {
   AttackDiscoveryService,
-  CasesService,
+  type CasesService,
 } from "../elastic/service/index.js";
 import type { KibanaCase } from "../shared/types.js";
 
@@ -543,6 +544,66 @@ describe("registerAttackDiscoveryTools", () => {
         message:
           'Acknowledged 1 of 3 attack discoveries in Kibana space "default". Not found there: "d-2", "d-3". ' +
           "If the missing attack discoveries are in another space, pass that space.",
+      });
+    });
+
+    it("reports a partial result with the reason, not success and not 'not found', when an index refused the write", async () => {
+      vi.mocked(attackDiscoveryService.acknowledgeDiscoveries).mockResolvedValueOnce({
+        updated: 1,
+        failure: "Elasticsearch answered 403 (action [indices:data/write/update/byquery] is unauthorized)",
+      });
+
+      const out = await server.tool("acknowledge-discoveries").callback({ discoveryIds: ["d-1", "d-2"] });
+
+      const body = parseToolText<Record<string, unknown>>(out);
+      expect(body).toEqual({
+        updated: 1,
+        failure: "Elasticsearch answered 403 (action [indices:data/write/update/byquery] is unauthorized)",
+        message:
+          'Acknowledged 1 of 2 attack discoveries in Kibana space "default". The rest could not be updated: ' +
+          "Elasticsearch answered 403 (action [indices:data/write/update/byquery] is unauthorized).",
+      });
+      // No `notFound`: a view can't tell which were acknowledged, and must not drop them all.
+      expect(body).not.toHaveProperty("notFound");
+    });
+
+    it("end to end: scheduled index updates 1, adhoc index answers 403, both ids exist", async () => {
+      const attackDiscoveryClient = createMockAttackDiscoveryClient();
+      vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+        .mockResolvedValueOnce({ updated: 1 })
+        .mockRejectedValueOnce(
+          new Error('Elasticsearch [primary] 403: {"error":{"type":"security_exception","reason":"not allowed"},"status":403}')
+        );
+      vi.mocked(attackDiscoveryClient.findExistingIds).mockResolvedValue(["d-1", "d-2"]);
+      const real = createMockMcpServer();
+      registerAttackDiscoveryTools(real as unknown as McpServer, {
+        attackDiscoveryService: new AttackDiscoveryService({ attackDiscoveryClient }),
+        casesService,
+        analytics,
+      });
+
+      const out = await real.tool("acknowledge-discoveries").callback({ discoveryIds: ["d-1", "d-2"] });
+
+      expect(parseToolText(out)).toEqual({
+        updated: 1,
+        failure: "Elasticsearch answered 403 (not allowed)",
+        message:
+          'Acknowledged 1 of 2 attack discoveries in Kibana space "default". ' +
+          "The rest could not be updated: Elasticsearch answered 403 (not allowed).",
+      });
+      expect(attackDiscoveryClient.findExistingIds).not.toHaveBeenCalled();
+    });
+
+    it("reports a partial result, not success, when fewer were updated although every id is in the space", async () => {
+      vi.mocked(attackDiscoveryService.acknowledgeDiscoveries).mockResolvedValueOnce({ updated: 1, notFound: [] });
+
+      const out = await server.tool("acknowledge-discoveries").callback({ discoveryIds: ["d-1", "d-2"] });
+
+      expect(parseToolText(out)).toEqual({
+        updated: 1,
+        notFound: [],
+        message:
+          'Acknowledged 1 of 2 attack discoveries in Kibana space "default". 1 was found there but not updated; try again.',
       });
     });
   });

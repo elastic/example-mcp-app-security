@@ -44,6 +44,37 @@ export function isMissingIndexError(err: unknown): boolean {
   return /^Elasticsearch \[[^\]]*\] 404: /.test(message) && message.includes("index_not_found_exception");
 }
 
+const FAILURE_REASON_MAX = 200;
+
+/**
+ * Why an Elasticsearch request failed, short and plain enough for a tool
+ * result: the status and Elasticsearch's own reason, never a whole response body.
+ */
+export function describeEsFailure(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  const match = /^Elasticsearch \[[^\]]*\] (\w+): ([\s\S]*)$/.exec(message);
+  let what = "";
+  let reason = message;
+  if (match) {
+    const [, status, detail] = match;
+    what = status === "network" ? "Elasticsearch couldn't be reached" : `Elasticsearch answered ${status}`;
+    try {
+      const body: unknown = JSON.parse(detail);
+      const error = typeof body === "string" ? body : (body as { error?: unknown } | null)?.error;
+      const text = typeof error === "string" ? error : (error as { reason?: unknown } | undefined)?.reason;
+      reason = typeof text === "string" ? text : "";
+    } catch {
+      reason = detail;
+    }
+  }
+  reason = reason.replace(/\s+/g, " ").trim().replace(/[.\s]+$/, "");
+  // A proxy answers with a page of HTML, which says nothing a person can use.
+  if (/<[a-z!/][^>]*>/i.test(reason)) reason = "";
+  if (reason.length > FAILURE_REASON_MAX) reason = `${reason.slice(0, FAILURE_REASON_MAX)}…`;
+  if (!what) return reason || "unknown error";
+  return reason ? `${what} (${reason})` : what;
+}
+
 /**
  * Outcome of a write addressed by document id in the call's space. An id that
  * lives in another space matches nothing here, which Elasticsearch reports as
@@ -54,6 +85,12 @@ export interface ByIdWriteResult {
   readonly updated: number;
   /** Requested ids that match no document in the space. Set only when fewer documents changed than were asked for, and it is known which. */
   readonly notFound?: readonly string[];
+  /**
+   * Why the rest could not be updated, when part of the write failed for a
+   * reason other than the ids not being there. `notFound` is then left unset:
+   * an id that wasn't updated may well exist.
+   */
+  readonly failure?: string;
 }
 
 /** Security Solution indices, which Kibana suffixes with the space ID. */

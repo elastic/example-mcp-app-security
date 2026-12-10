@@ -18,7 +18,8 @@ describe("checkByIdWrite", () => {
     ["a repeated id counted once", ["a", "a"], { updated: 1 }],
     ["no ids given", [], { updated: 0 }],
     ["more documents updated than ids given", ["a"], { updated: 2 }],
-    ["a count that fell short although every id exists", ["a", "b"], { updated: 1, notFound: [] }],
+    ["every id updated, with an empty notFound", ["a", "b"], { updated: 2, notFound: [] }],
+    ["every id updated although one index failed", ["a", "b"], { updated: 2, failure: "Elasticsearch answered 403" }],
   ])("has nothing to add for %s", (_case, ids, result) => {
     expect(checkByIdWrite(ids, result, ALERTS)).toBeUndefined();
   });
@@ -59,6 +60,44 @@ describe("checkByIdWrite", () => {
     expect(checkByIdWrite(["a", "b", "c"], { updated: 1, notFound: ["b", "c"] }, ALERTS)?.message).toBe(
       'Acknowledged 1 of 3 alerts in Kibana space "default". Not found there: "b", "c". ' +
         "If the missing alerts are in another space, pass that space."
+    );
+  });
+
+  it("doesn't read an empty notFound as success when fewer were changed than asked for", () => {
+    expect(checkByIdWrite(["a", "b"], { updated: 1, notFound: [] }, ALERTS)).toEqual({
+      message: 'Acknowledged 1 of 2 alerts in Kibana space "default". 1 was found there but not updated; try again.',
+    });
+    expect(checkByIdWrite(["a", "b", "c"], { updated: 1, notFound: [] }, ALERTS)?.message).toBe(
+      'Acknowledged 1 of 3 alerts in Kibana space "default". 2 were found there but not updated; try again.'
+    );
+  });
+
+  it("says why the rest could not be updated, without calling them not found or pointing at another space", () => {
+    const partial = runInSpace("soc", () =>
+      checkByIdWrite(["a", "b"], { updated: 1, failure: "Elasticsearch answered 403 (not allowed)" }, ALERTS)
+    );
+
+    expect(partial).toEqual({
+      message:
+        'Acknowledged 1 of 2 alerts in Kibana space "soc". ' +
+        "The rest could not be updated: Elasticsearch answered 403 (not allowed).",
+    });
+    expect(partial).not.toHaveProperty("notFound");
+    expect(partial?.message).not.toMatch(/not found|another space/);
+  });
+
+  it("prefers the failure over a notFound list, which can't be trusted next to it", () => {
+    expect(
+      checkByIdWrite(["a", "b"], { updated: 1, notFound: [], failure: "Elasticsearch answered 503" }, ALERTS)
+    ).toEqual({
+      message:
+        'Acknowledged 1 of 2 alerts in Kibana space "default". The rest could not be updated: Elasticsearch answered 503.',
+    });
+  });
+
+  it("throws the failure, not 'not found', when nothing was changed because the write failed", () => {
+    expect(() => checkByIdWrite(["a"], { updated: 0, failure: "Elasticsearch answered 403 (not allowed)" }, ALERTS)).toThrow(
+      'Nothing was acknowledged in Kibana space "default": Elasticsearch answered 403 (not allowed).'
     );
   });
 
