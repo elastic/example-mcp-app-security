@@ -5,7 +5,9 @@ This guide defines the least-privilege roles for the Elastic Security MCP app on
 - **[Quickstart](#quickstart--built-in-roles)** — assign a built-in Kibana role plus a small index-privileges add-on. Recommended for most users.
 - **[Advanced — Custom roles](#advanced--custom-roles)** — fully scripted role JSON. Use when you need to provision via API/IaC, or want finer-grained control than the built-ins offer.
 
-> **Space ID:** Kibana index patterns include a `<space-id>` segment (e.g., `.alerts-security.alerts-<space-id>`). For most deployments this is `default`. Replace `<space-id>` with your actual space ID throughout this guide. The app currently targets the `default` space, except the Alert Zero tools, which take a `spaceId`.
+> **Space ID:** Kibana index patterns include a `<space-id>` segment (e.g., `.alerts-security.alerts-<space-id>`). For most deployments this is `default`. Replace `<space-id>` with your actual space ID throughout this guide.
+>
+> The app works in the space set by `spaceId` in your [cluster configuration](setup-local.md#kibana-space) (`default` if unset), and its views can switch to other spaces the key can access. Grant index privileges for every space the user will work in by repeating each `<space-id>` pattern per space (e.g. `.alerts-security.alerts-default` and `.alerts-security.alerts-soc`). Switching spaces in the UI also needs Kibana privileges in those spaces; in a custom role, list each one in `resources` (e.g. `["space:default", "space:soc"]`).
 
 > **Serverless:** This guide targets stateful deployments. For Elastic Cloud Serverless Security projects, see [permissions-serverless.md](./permissions-serverless.md).
 
@@ -186,7 +188,7 @@ The built-in `editor` role grants All on every Kibana feature and `viewer` grant
 
 An approved action runs with the API key's privileges. The role also needs the privileges for the action itself, for example Alerts (All) to close alerts or Rules and Exceptions (All) to change a rule.
 
-The Alert Zero tools take a `spaceId`, so they are not limited to the `default` space. Grant the privileges in each space you use. To find out why Alert Zero is unavailable in a space, ask the assistant "is Alert Zero enabled?" (the `check-alert-zero-status` tool).
+The Alert Zero tools run in the same space as the other tools: the configured space, or the space passed as `space` or picked in the view. Alert Zero is enabled per space, so turn on the Advanced Setting and grant the privileges in each space you use. To find out why Alert Zero is unavailable in a space, ask the assistant "is Alert Zero enabled?" (the `check-alert-zero-status` tool).
 
 ---
 
@@ -231,10 +233,13 @@ The Alert Zero tools take a `spaceId`, so they are not limited to the `default` 
 
 - Index patterns use the Kibana space ID (e.g., `.alerts-security.alerts-default`)
 - If using a non-default space, update all index patterns in the companion role
-- The app currently targets the `default` space. The Alert Zero tools are the exception: they take a `spaceId`, and reading alert evidence there needs `read` on that space's alert index
+- The app uses the `spaceId` from your [cluster configuration](setup-local.md#kibana-space) (`default` if unset), or the space picked in the view; the key needs index privileges for that space
+- The other-space counts in the Alert triage and Attack Discovery empty states only include spaces whose indices the key can read
+- A space ID that doesn't exist is not rejected: tools that read Elasticsearch show no data, and tools that call Kibana fail with an error that depends on the API (in our tests: 404, 403 or 500). Check the ID with the `list-spaces` tool
 
 ### "No alerts found" but alerts exist in Kibana
 
+- The app reads one Kibana space at a time. If the alerts are in another space, set `spaceId` in your [cluster configuration](setup-local.md#kibana-space) or switch spaces from the view header
 - The companion role's index privileges may not cover the alert index for your space
 - Check the space ID in the index pattern matches your Kibana space
 
@@ -548,6 +553,8 @@ Use this appendix to build custom roles that enable only specific tools.
 | Generate sample data | `monitor` | `read`, `write` on `logs-*`, `.alerts-security.alerts-<space-id>` and `.internal.alerts-security.alerts-<space-id>-*` | Security (All), Rules and Exceptions (All), Alerts (All) |
 | Cleanup sample data | `monitor` | `read`, `write` on `logs-*`, `.alerts-security.alerts-<space-id>` and `.internal.alerts-security.alerts-<space-id>-*` | Security (All), Rules and Exceptions (All), Alerts (All) |
 
+Sample events are written to the `logs-*-default` data streams whatever the space; only the alerts and rules follow `<space-id>`.
+
 ### Alert Zero
 
 Also needs the [Alert Zero prerequisites](#alert-zero) (Enterprise license, per-space setting, supported solution view).
@@ -558,6 +565,16 @@ Also needs the [Alert Zero prerequisites](#alert-zero) (Enterprise license, per-
 | Review proposals | None | None | AlertZero (Read), Proposed Actions (Read), Agent Builder (Read), Agentic Investigations (Read) |
 | Explain a proposal | None | `read` on `.alerts-security.alerts-<space-id>` (alert evidence) | Same as Review proposals. Security (Read) and Rules and Exceptions (Read) add the current rule state for rule proposals |
 | Approve or decline (buttons in the view) | None | None | Same as Review proposals, with Proposed Actions (All), plus the privileges of the action itself |
+
+### Spaces
+
+| Operation | Cluster | Index privileges | Kibana features |
+|---|---|---|---|
+| List spaces (`list-spaces`) | — | — | Any Kibana privilege in a space; the result lists only the spaces the key can access |
+| Count alerts by space (`count-by-space`) | — | `read` on `.alerts-security.alerts-*` | — |
+| Count discoveries by space (`count-by-space`) | — | `read` on `.alerts-security.attack.discovery.alerts-*`, `.adhoc.alerts-security.attack.discovery.alerts-*` | — |
+
+`count-by-space` is a single Elasticsearch search, so it follows index privileges, not Kibana space access. It counts only the spaces whose indices the key can read (per-space patterns such as `.alerts-security.alerts-default` limit it to those spaces), and it can count a space the key has no Kibana access to.
 
 ---
 

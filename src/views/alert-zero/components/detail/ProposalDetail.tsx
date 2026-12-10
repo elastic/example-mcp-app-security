@@ -24,6 +24,7 @@ import {
   type AlertZeroProposalDetail,
   type ProposalWithMetadata,
 } from "../../../../shared/alert-zero-types";
+import { SPACE_ARG } from "../../../../shared/spaces";
 import { ALERT_ZERO_APP_TOOLS } from "../../api";
 import { useClock } from "../../clock";
 import type { ProposalDetailProps } from "../../types";
@@ -100,7 +101,7 @@ export function ProposalDetail({
         ? { ...prev, detailLoading: true, investigationLoading: true, detailError: undefined, investigationError: undefined }
         : initialState(card.id),
     );
-    api.callTool<AlertZeroProposalDetail>(ALERT_ZERO_APP_TOOLS.detail, { proposalId: card.id, spaceId }).then(
+    api.callTool<AlertZeroProposalDetail>(ALERT_ZERO_APP_TOOLS.detail, { proposalId: card.id, [SPACE_ARG]: spaceId }).then(
       (detail) => {
         if (!cancelled) setState((s) => ({ ...s, detail, detailLoading: false }));
       },
@@ -109,7 +110,10 @@ export function ProposalDetail({
       },
     );
     api
-      .callTool<AlertZeroInvestigation>(ALERT_ZERO_APP_TOOLS.investigation, { conversationId: card.conversationId, spaceId })
+      .callTool<AlertZeroInvestigation>(ALERT_ZERO_APP_TOOLS.investigation, {
+        conversationId: card.conversationId,
+        [SPACE_ARG]: spaceId,
+      })
       .then(
         (investigation) => {
           if (!cancelled) setState((s) => ({ ...s, investigation, investigationLoading: false }));

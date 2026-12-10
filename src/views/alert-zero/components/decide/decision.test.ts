@@ -226,15 +226,20 @@ describe("tool arguments", () => {
   it("sends the stored actionInput object and a trimmed rationale", () => {
     const p = proposal();
     const args = approveArgs(p, "  looks right  ", "soc");
-    expect(args).toEqual({ proposalId: "p1", actionInput: p.actionInput, rationale: "looks right", spaceId: "soc" });
+    expect(args).toEqual({ proposalId: "p1", actionInput: p.actionInput, rationale: "looks right", space: "soc" });
     expect(args.actionInput).toBe(p.actionInput);
     expect(approveArgs(p, "   ", "soc").rationale).toBeUndefined();
     expect(dismissArgs("p1", "duplicate", "", "soc")).toEqual({
       proposalId: "p1",
       dismissReason: "duplicate",
       rationale: undefined,
-      spaceId: "soc",
+      space: "soc",
     });
+  });
+
+  it("names the Kibana space `space`, never `spaceId`", () => {
+    expect(approveArgs(proposal(), "", "soc")).not.toHaveProperty("spaceId");
+    expect(dismissArgs("p1", "duplicate", "", "soc")).not.toHaveProperty("spaceId");
   });
 });
 

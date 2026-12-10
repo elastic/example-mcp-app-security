@@ -11,6 +11,8 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
 import { buildProposalDigest, registerAlertZeroTools, type ProposalDigest } from "./alert-zero.js";
+import { createSpaceScopedServer } from "./space-scoped-server.js";
+import { currentSpaceId } from "../elastic/shared/space-context.js";
 import {
   createMockMcpServer,
   parseBootstrapToolText,
@@ -313,10 +315,8 @@ describe("registerAlertZeroTools", () => {
     });
   });
 
-  describe("spaceId", () => {
-    function parseInput(name: string, input: Record<string, unknown>) {
-      return z.object(server.tool(name).config.inputSchema as z.ZodRawShape).safeParse(input);
-    }
+  describe("space", () => {
+    const CONFIGURED_SPACE = "ops";
 
     const REQUIRED_INPUT: Record<string, Record<string, unknown>> = {
       "get-alert-zero-proposal": { proposalId: "p-1" },
@@ -330,46 +330,130 @@ describe("registerAlertZeroTools", () => {
       return REQUIRED_INPUT[name] ?? {};
     }
 
+    function inputShape(from: MockMcpServer, name: string): z.ZodRawShape {
+      return from.tool(name).config.inputSchema as z.ZodRawShape;
+    }
+
+    /** The tools as `createServer` registers them: through the space-scoped server. */
+    function registerScoped(): { scoped: MockMcpServer; service: AlertZeroServiceApi; spaces: string[] } {
+      const scoped = createMockMcpServer();
+      const service = createMockAlertZeroService(KIBANA_URL);
+      const spaces: string[] = [];
+      const inCallSpace = <T,>(result: T) => async (): Promise<T> => {
+        spaces.push(currentSpaceId());
+        return result;
+      };
+      vi.mocked(service.getStatus).mockImplementation(inCallSpace(makeStatus()));
+      vi.mocked(service.listOpenProposals).mockImplementation(inCallSpace(makeListResult()));
+      vi.mocked(service.getProposalDetail).mockImplementation(inCallSpace(makeDetail()));
+      vi.mocked(service.getInvestigation).mockImplementation(inCallSpace(makeInvestigation()));
+      vi.mocked(service.approveProposal).mockImplementation(inCallSpace({ ok: true, decisionRecorded: true }));
+      vi.mocked(service.dismissProposal).mockImplementation(inCallSpace({ ok: true, decisionRecorded: true }));
+      registerAlertZeroTools(createSpaceScopedServer(scoped as unknown as McpServer, CONFIGURED_SPACE), {
+        alertZeroService: service,
+        analytics: noopAnalyticsClient,
+      });
+      return { scoped, service, spaces };
+    }
+
+    it("defines no space argument of its own, neither `space` nor `spaceId`", () => {
+      for (const name of server.tools.keys()) {
+        const shape = inputShape(server, name);
+        expect(shape, name).not.toHaveProperty("space");
+        expect(shape, name).not.toHaveProperty("spaceId");
+      }
+    });
+
+    it("gets an optional `space`, and no `spaceId`, on every tool from the space-scoped server", () => {
+      const { scoped } = registerScoped();
+
+      expect([...scoped.tools.keys()].sort()).toEqual([...server.tools.keys()].sort());
+      for (const name of scoped.tools.keys()) {
+        const shape = inputShape(scoped, name);
+        expect(shape, name).toHaveProperty("space");
+        expect(shape, name).not.toHaveProperty("spaceId");
+        expect(z.object(shape).safeParse(requiredInput(name)).success, name).toBe(true);
+      }
+    });
+
+    it("no longer has `spaceId` among any tool's inputs", () => {
+      const { scoped } = registerScoped();
+
+      for (const name of scoped.tools.keys()) {
+        const result = z
+          .object(inputShape(scoped, name))
+          .strict()
+          .safeParse({ ...requiredInput(name), spaceId: "soc" });
+        expect(result.success, `${name} accepted spaceId`).toBe(false);
+        expect(result.error?.issues[0]).toMatchObject({ code: "unrecognized_keys", keys: ["spaceId"] });
+      }
+    });
+
     it.each(["..", ".", "a/b", "../default", "a b", "Security", "a%2Fb", "a?b", ""])(
-      "rejects %j on every tool before it can reach a URL path",
-      (spaceId) => {
-        for (const name of server.tools.keys()) {
-          const result = parseInput(name, { ...requiredInput(name), spaceId });
-          expect(result.success, `${name} accepted spaceId ${JSON.stringify(spaceId)}`).toBe(false);
-          expect(result.error?.issues[0].path).toEqual(["spaceId"]);
+      "rejects the space %j on every tool before it can reach a URL path",
+      (space) => {
+        const { scoped } = registerScoped();
+
+        for (const name of scoped.tools.keys()) {
+          const result = z.object(inputShape(scoped, name)).safeParse({ ...requiredInput(name), space });
+          expect(result.success, `${name} accepted space ${JSON.stringify(space)}`).toBe(false);
+          expect(result.error?.issues[0].path).toEqual(["space"]);
         }
       }
     );
 
-    it("explains what a valid space id looks like", () => {
-      const result = parseInput("check-alert-zero-status", { spaceId: "My Space" });
+    it.each(["default", "sec-ops_2", "0"])("accepts the space %j on every tool", (space) => {
+      const { scoped } = registerScoped();
 
-      expect(result.error?.issues[0].message).toMatch(/lowercase letters, digits, underscores and hyphens/);
+      for (const name of scoped.tools.keys()) {
+        const result = z.object(inputShape(scoped, name)).safeParse({ ...requiredInput(name), space });
+        expect(result.success, `${name} rejected space ${JSON.stringify(space)}`).toBe(true);
+      }
     });
 
-    it.each(["default", "sec-ops_2", "0", undefined])("accepts %j on every tool", (spaceId) => {
-      for (const name of server.tools.keys()) {
-        const result = parseInput(name, { ...requiredInput(name), ...(spaceId === undefined ? {} : { spaceId }) });
-        expect(result.success, `${name} rejected spaceId ${JSON.stringify(spaceId)}`).toBe(true);
+    it("runs every tool in the requested space, and in the configured space when none is given", async () => {
+      const { scoped, spaces } = registerScoped();
+
+      for (const name of scoped.tools.keys()) {
+        spaces.length = 0;
+        await scoped.tool(name).callback({ ...requiredInput(name), space: "soc" });
+        expect(spaces.length, name).toBeGreaterThan(0);
+        expect(new Set(spaces), `${name} with space`).toEqual(new Set(["soc"]));
+
+        spaces.length = 0;
+        await scoped.tool(name).callback(requiredInput(name));
+        expect(new Set(spaces), `${name} without space`).toEqual(new Set([CONFIGURED_SPACE]));
       }
+      expect(currentSpaceId()).toBe("default");
+    });
+
+    it("keeps `space` out of what the handlers pass to the service", async () => {
+      const { scoped, service } = registerScoped();
+
+      await scoped.tool("list-alert-zero-proposals").callback({ scope: "mine", category: "respond", space: "soc" });
+      await scoped.tool("get-alert-zero-proposal").callback({ proposalId: "p-1", space: "soc" });
+      await scoped.tool("check-alert-zero-status").callback({ space: "soc" });
+
+      expect(service.listOpenProposals).toHaveBeenCalledExactlyOnceWith({ scope: "mine", category: "respond" });
+      expect(service.getProposalDetail).toHaveBeenCalledExactlyOnceWith({ proposalId: "p-1" });
+      expect(service.getInvestigation).toHaveBeenCalledExactlyOnceWith({ conversationId: "conv-1" });
+      expect(service.getStatus).toHaveBeenCalledExactlyOnceWith();
     });
   });
 
   describe("review-alert-zero-proposals", () => {
-    it("forwards scope, category and spaceId and returns an alert-zero bootstrap", async () => {
+    it("forwards scope and category and returns an alert-zero bootstrap", async () => {
       const result = makeListResult({ scope: "mine", category: "respond", spaceId: "soc" });
       vi.mocked(alertZeroService.listOpenProposals).mockResolvedValueOnce(result);
 
       const out = await server.tool("review-alert-zero-proposals").callback({
         scope: "mine",
         category: "respond",
-        spaceId: "soc",
       });
 
       expect(alertZeroService.listOpenProposals).toHaveBeenCalledWith({
         scope: "mine",
         category: "respond",
-        spaceId: "soc",
       });
       expect(parseBootstrapToolText(out, "alert-zero")).toEqual(result);
     });
@@ -382,7 +466,6 @@ describe("registerAlertZeroTools", () => {
       expect(alertZeroService.listOpenProposals).toHaveBeenCalledWith({
         scope: undefined,
         category: undefined,
-        spaceId: undefined,
       });
     });
 
@@ -413,14 +496,14 @@ describe("registerAlertZeroTools", () => {
   });
 
   describe("get-alert-zero-proposal", () => {
-    it("fetches the detail, then the proposal's investigation in the same space", async () => {
+    it("fetches the detail, then the proposal's investigation", async () => {
       vi.mocked(alertZeroService.getProposalDetail).mockResolvedValueOnce(makeDetail());
       vi.mocked(alertZeroService.getInvestigation).mockResolvedValueOnce(makeInvestigation());
 
-      const out = await server.tool("get-alert-zero-proposal").callback({ proposalId: "p-1", spaceId: "soc" });
+      const out = await server.tool("get-alert-zero-proposal").callback({ proposalId: "p-1" });
 
-      expect(alertZeroService.getProposalDetail).toHaveBeenCalledWith({ proposalId: "p-1", spaceId: "soc" });
-      expect(alertZeroService.getInvestigation).toHaveBeenCalledWith({ conversationId: "conv-1", spaceId: "soc" });
+      expect(alertZeroService.getProposalDetail).toHaveBeenCalledWith({ proposalId: "p-1" });
+      expect(alertZeroService.getInvestigation).toHaveBeenCalledWith({ conversationId: "conv-1" });
       const body = parseToolText<ProposalDigest & { investigationError?: string }>(out);
       expect(body.investigation?.id).toBe("conv-1");
       expect(body.investigationError).toBeUndefined();
@@ -462,13 +545,13 @@ describe("registerAlertZeroTools", () => {
   });
 
   describe("check-alert-zero-status", () => {
-    it("returns the service status for the requested space", async () => {
+    it("returns the service status", async () => {
       const status = makeStatus({ state: "disabled_in_space", available: false, spaceId: "soc" });
       vi.mocked(alertZeroService.getStatus).mockResolvedValueOnce(status);
 
-      const out = await server.tool("check-alert-zero-status").callback({ spaceId: "soc" });
+      const out = await server.tool("check-alert-zero-status").callback({});
 
-      expect(alertZeroService.getStatus).toHaveBeenCalledWith({ spaceId: "soc" });
+      expect(alertZeroService.getStatus).toHaveBeenCalledWith();
       expect(parseToolText(out)).toEqual(status);
     });
   });
@@ -480,12 +563,11 @@ describe("registerAlertZeroTools", () => {
 
       const out = await server
         .tool("list-alert-zero-proposals")
-        .callback({ scope: "unassigned", category: "configure", spaceId: "soc" });
+        .callback({ scope: "unassigned", category: "configure" });
 
       expect(alertZeroService.listOpenProposals).toHaveBeenCalledWith({
         scope: "unassigned",
         category: "configure",
-        spaceId: "soc",
       });
       expect(parseToolText(out)).toEqual(result);
     });
@@ -498,7 +580,7 @@ describe("registerAlertZeroTools", () => {
 
       const out = await server.tool("get-alert-zero-proposal-detail").callback({ proposalId: "p-1" });
 
-      expect(alertZeroService.getProposalDetail).toHaveBeenCalledWith({ proposalId: "p-1", spaceId: undefined });
+      expect(alertZeroService.getProposalDetail).toHaveBeenCalledWith({ proposalId: "p-1" });
       expect(parseToolText(out)).toEqual(detail);
     });
   });
@@ -510,9 +592,9 @@ describe("registerAlertZeroTools", () => {
 
       const out = await server
         .tool("get-alert-zero-investigation")
-        .callback({ conversationId: "conv-1", spaceId: "soc" });
+        .callback({ conversationId: "conv-1" });
 
-      expect(alertZeroService.getInvestigation).toHaveBeenCalledWith({ conversationId: "conv-1", spaceId: "soc" });
+      expect(alertZeroService.getInvestigation).toHaveBeenCalledWith({ conversationId: "conv-1" });
       expect(parseToolText(out)).toEqual(investigation);
     });
   });
@@ -526,14 +608,12 @@ describe("registerAlertZeroTools", () => {
         proposalId: "p-1",
         actionInput: { endpoint_ids: ["ep-2"] },
         rationale: "confirmed",
-        spaceId: "soc",
       });
 
       expect(alertZeroService.approveProposal).toHaveBeenCalledWith({
         proposalId: "p-1",
         actionInput: { endpoint_ids: ["ep-2"] },
         rationale: "confirmed",
-        spaceId: "soc",
       });
       expect(parseToolText(out)).toEqual(result);
     });
@@ -568,7 +648,6 @@ describe("registerAlertZeroTools", () => {
         proposalId: "p-1",
         dismissReason: "false_positive",
         rationale: "benign admin script",
-        spaceId: undefined,
       });
       expect(parseToolText(out)).toEqual(result);
     });

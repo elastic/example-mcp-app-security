@@ -6,7 +6,6 @@
  */
 
 import {
-  spacePrefix,
   type AlertZeroCategory,
   type Conversation,
   type ConversationAttachment,
@@ -19,16 +18,10 @@ import type { EsClient } from "../es-client/index.js";
 import type { KibanaClient } from "../kibana-client/index.js";
 import { KibanaHttpError } from "../kibana-client/kibana-http-error.js";
 import { pathSegment } from "../shared/path-segment.js";
+import { MISSING_INDEX_IS_EMPTY, spaceIndices } from "../shared/space-context.js";
 import type { AlertSearchHit, SearchAlertsResponse } from "./casesClient.js";
 
-const ALERTS_INDEX_PATTERN = ".alerts-security.alerts-*";
 const ALERT_WORKFLOW_TAGS_FIELD = "kibana.alert.workflow_tags";
-const ALERT_SEARCH_PARAMS = { ignore_unavailable: "true", allow_no_indices: "true" } as const;
-
-/** The alerts index (an alias over its backing indices) of one Kibana space. */
-export function alertsIndexForSpace(spaceId: string): string {
-  return `.alerts-security.alerts-${spaceId}`;
-}
 
 /** Per-space Advanced Setting that gates the Alert Zero app and its internal API (off by default). */
 export const ALERT_ZERO_ENABLED_SETTING = "securitySolution:enableAlertZero";
@@ -147,25 +140,26 @@ interface AlertZeroClientOptions {
  * detection rules, plus the Elasticsearch alert searches (by id and by
  * workflow tag) used to enrich alert attachments.
  *
- * Each Kibana method maps 1:1 to an endpoint and takes an optional `spaceId`
- * that prefixes the path with `/s/<space>` (the default space has no prefix).
+ * Each Kibana method maps 1:1 to an endpoint and passes a space-less path:
+ * the Kibana client prefixes it with `/s/<space>` for the space of the tool
+ * call in progress (the default space has no prefix).
  */
 export class AlertZeroClient {
   constructor(private readonly options: AlertZeroClientOptions) {}
 
   /** GET `/internal/alertzero/investigations/count` — the availability probe. */
-  async getInvestigationsCount(spaceId?: string): Promise<InvestigationsCountResponse> {
+  async getInvestigationsCount(): Promise<InvestigationsCountResponse> {
     const { data } = await this.options.kibanaClient.get<InvestigationsCountResponse>(
-      `${spacePrefix(spaceId)}/internal/alertzero/investigations/count`,
+      "/internal/alertzero/investigations/count",
       { headers: INTERNAL_V1_HEADERS }
     );
     return data;
   }
 
   /** POST `/api/core/capabilities` (unversioned). */
-  async getCapabilities(spaceId?: string): Promise<KibanaCapabilities> {
+  async getCapabilities(): Promise<KibanaCapabilities> {
     const { data } = await this.options.kibanaClient.post<KibanaCapabilities>(
-      `${spacePrefix(spaceId)}/api/core/capabilities`,
+      "/api/core/capabilities",
       { applications: [] }
     );
     return data;
@@ -173,6 +167,9 @@ export class AlertZeroClient {
 
   /**
    * GET `/api/spaces/space/{id}`; `undefined` on 404, other failures throw.
+   * A lookup by id, sent under the current space's prefix like every other
+   * path: Kibana answers the same 404 for a space that doesn't exist with or
+   * without the prefix.
    * Response type: `Space` in x-pack/platform/plugins/shared/spaces/common/types/space/v1.ts
    */
   async getSpace(spaceId: string): Promise<KibanaSpace | undefined> {
@@ -190,14 +187,14 @@ export class AlertZeroClient {
 
   /**
    * GET `/api/kibana/settings` (unversioned) — whether `securitySolution:enableAlertZero`
-   * is on in the space. The route lists only settings changed from their default, and
+   * is on in the current space. The route lists only settings changed from their default, and
    * this one defaults to off, so an absent key reads as `false`. `undefined` when the
    * response carries no settings at all; failures throw.
    * Route: src/core/packages/ui-settings/server-internal/src/routes/get.ts
    */
-  async getAlertZeroSetting(spaceId?: string): Promise<boolean | undefined> {
+  async getAlertZeroSetting(): Promise<boolean | undefined> {
     const { data } = await this.options.kibanaClient.get<UserProvidedSettingsResponse>(
-      `${spacePrefix(spaceId)}/api/kibana/settings`
+      "/api/kibana/settings"
     );
     const settings = data?.settings;
     if (!settings || typeof settings !== "object") return undefined;
@@ -211,24 +208,19 @@ export class AlertZeroClient {
    */
   async getProposalsByCategory(
     category: AlertZeroCategory,
-    page: PageParams,
-    spaceId?: string
+    page: PageParams
   ): Promise<ProposalsPage<ProposalItem>> {
     const { data } = await this.options.kibanaClient.get<ProposalsPage<ProposalItem>>(
-      `${spacePrefix(spaceId)}/internal/alertzero/proposals/category/${pathSegment(category)}`,
+      `/internal/alertzero/proposals/category/${pathSegment(category)}`,
       { params: { size: page.size, from: page.from }, headers: INTERNAL_V1_HEADERS }
     );
     return data;
   }
 
   /** GET `/internal/proposals/{id}`. */
-  async getProposal(
-    proposalId: string,
-    spaceId?: string,
-    { timeoutMs }: RequestOptions = {}
-  ): Promise<ProposalWithMetadata> {
+  async getProposal(proposalId: string, { timeoutMs }: RequestOptions = {}): Promise<ProposalWithMetadata> {
     const { data } = await this.options.kibanaClient.get<ProposalWithMetadata>(
-      `${spacePrefix(spaceId)}/internal/proposals/${pathSegment(proposalId)}`,
+      `/internal/proposals/${pathSegment(proposalId)}`,
       { headers: INTERNAL_V1_HEADERS, ...(timeoutMs !== undefined ? { timeout: timeoutMs } : {}) }
     );
     return data;
@@ -240,11 +232,10 @@ export class AlertZeroClient {
    */
   async listProposalsByConversation(
     conversationId: string,
-    page: PageParams,
-    spaceId?: string
+    page: PageParams
   ): Promise<ProposalsPage<ProposalWithMetadata>> {
     const { data } = await this.options.kibanaClient.get<ProposalsPage<ProposalWithMetadata>>(
-      `${spacePrefix(spaceId)}/internal/proposals`,
+      "/internal/proposals",
       {
         params: { conversationId, size: page.size, from: page.from },
         headers: INTERNAL_V1_HEADERS,
@@ -259,14 +250,11 @@ export class AlertZeroClient {
    * ids per call; ids the caller can't read are left out of `results`.
    * Query schema: `listInvestigationsQuerySchema` in x-pack/platform/plugins/shared/agentic_investigations/common/investigations/investigation.ts
    */
-  async listInvestigations(
-    conversationIds: readonly string[],
-    spaceId?: string
-  ): Promise<ListInvestigationsResponse> {
+  async listInvestigations(conversationIds: readonly string[]): Promise<ListInvestigationsResponse> {
     // Without an `id` filter the route lists every investigation in the space.
     if (conversationIds.length === 0) return { results: [] };
     const { data } = await this.options.kibanaClient.get<ListInvestigationsResponse>(
-      `${spacePrefix(spaceId)}/internal/investigations/investigations`,
+      "/internal/investigations/investigations",
       {
         params: { id: [...conversationIds], per_page: MAX_INVESTIGATION_IDS_PER_CALL },
         // Kibana reads repeated keys (`id=a&id=b`); axios would send `id[]=a&id[]=b`,
@@ -279,9 +267,9 @@ export class AlertZeroClient {
   }
 
   /** GET `/api/agent_builder/conversations/{id}`. */
-  async getConversation(conversationId: string, spaceId?: string): Promise<Conversation> {
+  async getConversation(conversationId: string): Promise<Conversation> {
     const { data } = await this.options.kibanaClient.get<Conversation>(
-      `${spacePrefix(spaceId)}/api/agent_builder/conversations/${pathSegment(conversationId)}`,
+      `/api/agent_builder/conversations/${pathSegment(conversationId)}`,
       { headers: PUBLIC_HEADERS }
     );
     return data;
@@ -291,21 +279,18 @@ export class AlertZeroClient {
    * GET `/api/agent_builder/conversations/{id}/attachments?include_deleted=true`.
    * Query schema: x-pack/platform/plugins/shared/agent_builder/server/routes/attachments.ts
    */
-  async getConversationAttachments(
-    conversationId: string,
-    spaceId?: string
-  ): Promise<ConversationAttachmentsResponse> {
+  async getConversationAttachments(conversationId: string): Promise<ConversationAttachmentsResponse> {
     const { data } = await this.options.kibanaClient.get<ConversationAttachmentsResponse>(
-      `${spacePrefix(spaceId)}/api/agent_builder/conversations/${pathSegment(conversationId)}/attachments`,
+      `/api/agent_builder/conversations/${pathSegment(conversationId)}/attachments`,
       { params: { include_deleted: true }, headers: PUBLIC_HEADERS }
     );
     return data;
   }
 
   /** GET `/internal/security/user_profile` — for an API key, the key owner's profile. */
-  async getCurrentUserProfile(spaceId?: string): Promise<UserProfileSummary> {
+  async getCurrentUserProfile(): Promise<UserProfileSummary> {
     const { data } = await this.options.kibanaClient.get<UserProfileSummary>(
-      `${spacePrefix(spaceId)}/internal/security/user_profile`
+      "/internal/security/user_profile"
     );
     return data;
   }
@@ -314,12 +299,9 @@ export class AlertZeroClient {
    * POST `/internal/security/user_profile/_bulk_get` — unknown uids are omitted from the result.
    * Body schema: x-pack/platform/plugins/shared/security/server/routes/user_profile/bulk_get.ts
    */
-  async bulkGetUserProfiles(
-    uids: readonly string[],
-    spaceId?: string
-  ): Promise<UserProfileSummary[]> {
+  async bulkGetUserProfiles(uids: readonly string[]): Promise<UserProfileSummary[]> {
     const { data } = await this.options.kibanaClient.post<UserProfileSummary[]>(
-      `${spacePrefix(spaceId)}/internal/security/user_profile/_bulk_get`,
+      "/internal/security/user_profile/_bulk_get",
       { uids, dataPath: "avatar" }
     );
     return data;
@@ -330,13 +312,9 @@ export class AlertZeroClient {
    * decision is written; a gateless one (`gate: "none"`) responds with `decision` set.
    * Body schema: `approveProposalRequestSchema` in x-pack/platform/packages/shared/kbn-proposals-common/src/proposal.ts
    */
-  async approveProposal(
-    proposalId: string,
-    body: ApproveProposalBody,
-    spaceId?: string
-  ): Promise<ProposalWithMetadata> {
+  async approveProposal(proposalId: string, body: ApproveProposalBody): Promise<ProposalWithMetadata> {
     const { data } = await this.options.kibanaClient.post<ProposalWithMetadata>(
-      `${spacePrefix(spaceId)}/internal/proposals/${pathSegment(proposalId)}/approve`,
+      `/internal/proposals/${pathSegment(proposalId)}/approve`,
       body,
       { headers: INTERNAL_V1_HEADERS }
     );
@@ -348,13 +326,9 @@ export class AlertZeroClient {
    * decision is written; a gateless one (`gate: "none"`) responds with `decision` set.
    * Body schema: `dismissProposalRequestSchema` in x-pack/platform/packages/shared/kbn-proposals-common/src/proposal.ts
    */
-  async dismissProposal(
-    proposalId: string,
-    body: DismissProposalBody,
-    spaceId?: string
-  ): Promise<ProposalWithMetadata> {
+  async dismissProposal(proposalId: string, body: DismissProposalBody): Promise<ProposalWithMetadata> {
     const { data } = await this.options.kibanaClient.post<ProposalWithMetadata>(
-      `${spacePrefix(spaceId)}/internal/proposals/${pathSegment(proposalId)}/dismiss`,
+      `/internal/proposals/${pathSegment(proposalId)}/dismiss`,
       body,
       { headers: INTERNAL_V1_HEADERS }
     );
@@ -365,47 +339,50 @@ export class AlertZeroClient {
    * GET `/api/detection_engine/rules?id=` — by saved-object id (must be a UUID).
    * Query schema: x-pack/solutions/security/plugins/security_solution/common/api/detection_engine/rule_management/crud/read_rule/read_rule_route.schema.yaml
    */
-  async getRuleById(id: string, spaceId?: string): Promise<DetectionRule> {
+  async getRuleById(id: string): Promise<DetectionRule> {
     const { data } = await this.options.kibanaClient.get<DetectionRule>(
-      `${spacePrefix(spaceId)}/api/detection_engine/rules`,
+      "/api/detection_engine/rules",
       { params: { id }, headers: PUBLIC_HEADERS }
     );
     return data;
   }
 
   /** GET `/api/detection_engine/rules?rule_id=` — by signature rule id (same schema as `getRuleById`). */
-  async getRuleByRuleId(ruleId: string, spaceId?: string): Promise<DetectionRule> {
+  async getRuleByRuleId(ruleId: string): Promise<DetectionRule> {
     const { data } = await this.options.kibanaClient.get<DetectionRule>(
-      `${spacePrefix(spaceId)}/api/detection_engine/rules`,
+      "/api/detection_engine/rules",
       { params: { rule_id: ruleId }, headers: PUBLIC_HEADERS }
     );
     return data;
   }
 
   /**
-   * POST `/.alerts-security.alerts-*` `_search` with an `ids` query. A search
-   * rather than `_mget` so it spans every backing index after rollover.
+   * POST `/.alerts-security.alerts-<space>/_search` with an `ids` query, in the
+   * current space: an investigation's alerts live in its own space. A search
+   * rather than `_mget` so it spans every backing index of the alias after
+   * rollover. A space whose alerts index doesn't exist yet reads as no hits.
    */
   async searchAlertsByIds(
     ids: readonly string[],
     sourceFields: readonly string[]
   ): Promise<AlertSearchHit[]> {
     const { data } = await this.options.esClient.post<SearchAlertsResponse>(
-      `/${ALERTS_INDEX_PATTERN}/_search`,
+      `/${alertsIndex()}/_search`,
       {
         size: Math.min(ids.length, 10_000),
         query: { ids: { values: ids } },
         _source: sourceFields,
       },
-      { params: ALERT_SEARCH_PARAMS }
+      MISSING_INDEX_IS_EMPTY
     );
     return data.hits.hits;
   }
 
   /**
-   * POST `/.alerts-security.alerts-*` `_search` for alerts carrying any of `tags` in
-   * `kibana.alert.workflow_tags`, newest first. `total` is every match, which can
-   * exceed the `size` hits returned.
+   * POST `/.alerts-security.alerts-<space>/_search`, in the current space, for
+   * alerts carrying any of `tags` in `kibana.alert.workflow_tags`, newest first.
+   * `total` is every match, which can exceed the `size` hits returned. A space
+   * whose alerts index doesn't exist yet reads as no hits.
    * Mirrors x-pack/solutions/security/plugins/security_solution/server/agent_builder/tools/get_alerts_by_tags.ts
    */
   async searchAlertsByTags(
@@ -414,7 +391,7 @@ export class AlertZeroClient {
     size: number
   ): Promise<{ hits: AlertSearchHit[]; total: number }> {
     const { data } = await this.options.esClient.post<SearchAlertsWithTotalResponse>(
-      `/${ALERTS_INDEX_PATTERN}/_search`,
+      `/${alertsIndex()}/_search`,
       {
         size,
         query: { terms: { [ALERT_WORKFLOW_TAGS_FIELD]: tags } },
@@ -422,7 +399,7 @@ export class AlertZeroClient {
         track_total_hits: true,
         _source: sourceFields,
       },
-      { params: ALERT_SEARCH_PARAMS }
+      MISSING_INDEX_IS_EMPTY
     );
     const hits = data.hits.hits;
     const { total } = data.hits;
@@ -431,14 +408,16 @@ export class AlertZeroClient {
 
   /**
    * POST `/_security/user/_has_privileges` — whether the API key may `read` the
-   * space's alerts index. The wildcard alert searches can't tell: for an index
-   * the key may not read they answer 200 with no hits, as if there were none.
+   * current space's alerts index. The alert searches can't be relied on to tell:
+   * they ask Elasticsearch to ignore unavailable indices, and it may then answer
+   * 200 with no hits for an index the key may not read, as if there were none,
+   * rather than refuse with a 403.
    * `undefined` when the response doesn't say; failures throw.
    * Response: `{ has_all_requested, index: { "<name>": { read } } }`
    * (https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-has-privileges)
    */
-  async canReadAlertsIndex(spaceId: string): Promise<boolean | undefined> {
-    const name = alertsIndexForSpace(spaceId);
+  async canReadAlertsIndex(): Promise<boolean | undefined> {
+    const name = spaceIndices.alerts();
     const { data } = await this.options.esClient.post<HasPrivilegesResponse>("/_security/user/_has_privileges", {
       index: [{ names: [name], privileges: ["read"] }],
     });
@@ -446,4 +425,9 @@ export class AlertZeroClient {
     const read = data?.index?.[name]?.read;
     return typeof read === "boolean" ? read : undefined;
   }
+}
+
+/** Security Solution alerts alias for the current call's space. */
+function alertsIndex(): string {
+  return pathSegment(spaceIndices.alerts());
 }

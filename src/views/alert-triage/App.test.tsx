@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeAll } from "vitest";
 import { render, fireEvent, waitFor, act } from "@testing-library/react";
 import type { App as McpApp } from "@modelcontextprotocol/ext-apps";
 import { McpAppContext, type McpAppContextValue } from "../../shared/hooks/McpAppContext.js";
@@ -191,5 +191,153 @@ describe("Alert Triage AppContent — stale response guard", () => {
     // should reflect the newer, unfiltered result, not "host-old".
     expect(queryByText("host-old")).toBeNull();
     expect(getAllByText("host-a").length).toBeGreaterThan(0);
+  });
+});
+
+describe("Alert Triage AppContent — acknowledging an alert", () => {
+  const NOT_FOUND =
+    'No alert with id "a1" was found in Kibana space "default", so nothing was acknowledged. If the alert is in another space, pass that space.';
+  const NOT_REOPENED =
+    'No alert with id "a1" was found in Kibana space "default", so nothing was reopened. If the alert is in another space, pass that space.';
+
+  // jsdom has no layout: the view scrolls the selected alert into view.
+  beforeAll(() => {
+    Element.prototype.scrollIntoView = vi.fn();
+  });
+
+  function namedAlert(id: string, rule: string): SecurityAlert {
+    const alert = makeAlert(id, "host-a");
+    return { ...alert, _source: { ...alert._source, "kibana.alert.rule.name": rule } };
+  }
+
+  const errorResult = (text: string) => ({ isError: true, content: [{ type: "text", text }] });
+  const ok = (data: unknown) => ({ content: [{ type: "text", text: JSON.stringify(data) }] });
+
+  type Outcome = () => unknown;
+
+  /** Renders two alerts and answers the acknowledge tools with the given outcomes. */
+  function renderQueue(outcomes: { acknowledge: Outcome; unacknowledge?: Outcome }) {
+    const summary: AlertSummary = {
+      ...unfilteredSummary(),
+      alerts: [namedAlert("a1", "Rule A"), namedAlert("a2", "Rule B")],
+    };
+    const callServerTool = vi.fn().mockImplementation(async ({ name }) => {
+      if (name === "poll-alerts") return toolResult(summary);
+      if (name === "acknowledge-alert") return outcomes.acknowledge();
+      if (name === "unacknowledge-alert") return (outcomes.unacknowledge ?? (() => ok({ success: true })))();
+      return { content: [] };
+    });
+    const utils = renderAppContent(makeContext({ callServerTool }));
+    const listed = () =>
+      [...utils.container.querySelectorAll(".alert-card .alert-card-title")].map((el) => el.textContent);
+    const toasts = () => [...document.querySelectorAll(".toast")] as HTMLElement[];
+    const calls = (name: string) => callServerTool.mock.calls.filter((call) => call[0]?.name === name);
+    return { ...utils, listed, toasts, calls };
+  }
+
+  async function acknowledgeFirst(view: ReturnType<typeof renderQueue>) {
+    // Alerts are grouped by host and the group starts collapsed.
+    await waitFor(() => expect(view.container.querySelector("button.group-card")).toBeTruthy());
+    fireEvent.click(view.container.querySelector("button.group-card") as HTMLElement);
+    expect(view.listed()).toEqual(["Rule A", "Rule B"]);
+    fireEvent.click(view.container.querySelector(".alert-card") as HTMLElement);
+    fireEvent.click(await view.findByRole("button", { name: /Take Action/ }));
+    await act(async () => {
+      fireEvent.click(view.getByRole("menuitem", { name: "Acknowledge alert" }));
+    });
+    expect(view.calls("acknowledge-alert")).toHaveLength(1);
+    expect(view.calls("acknowledge-alert")[0][0].arguments).toEqual({ alertId: "a1" });
+  }
+
+  it("removes the alert and offers Undo when the server acknowledged it", async () => {
+    const view = renderQueue({ acknowledge: () => ok({ success: true, alertId: "a1" }) });
+    await acknowledgeFirst(view);
+
+    expect(view.listed()).toEqual(["Rule B"]);
+    expect(view.toasts()).toHaveLength(1);
+    expect(view.toasts()[0]).toHaveClass("toast-tone-success");
+    expect(view.toasts()[0].querySelector(".toast-message")?.textContent).toBe("Alert acknowledged");
+
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Undo" }));
+    });
+    expect(view.calls("unacknowledge-alert")[0][0].arguments).toEqual({ alertId: "a1" });
+    expect(view.listed()).toEqual(["Rule A", "Rule B"]);
+    expect(view.getByText("Alert restored")).toBeTruthy();
+  });
+
+  it("keeps the alert and shows the server's message when the result is an error", async () => {
+    const view = renderQueue({ acknowledge: () => errorResult(NOT_FOUND) });
+    await acknowledgeFirst(view);
+
+    expect(view.listed()).toEqual(["Rule A", "Rule B"]);
+    expect(view.toasts()).toHaveLength(1);
+    expect(view.toasts()[0]).toHaveClass("toast-tone-danger");
+    expect(view.toasts()[0].querySelector(".toast-message")?.textContent).toBe(NOT_FOUND);
+    expect(view.queryByText("Alert acknowledged")).toBeNull();
+    expect(view.queryByRole("button", { name: "Undo" })).toBeNull();
+    // The alert stays open in the detail pane.
+    expect(view.getByRole("button", { name: /Take Action/ })).toBeTruthy();
+  });
+
+  it("keeps the alert and says why when the call is rejected", async () => {
+    const view = renderQueue({
+      acknowledge: () => {
+        throw new Error("Request timed out");
+      },
+    });
+    await acknowledgeFirst(view);
+
+    expect(view.listed()).toEqual(["Rule A", "Rule B"]);
+    expect(view.toasts()).toHaveLength(1);
+    expect(view.toasts()[0]).toHaveClass("toast-tone-danger");
+    expect(view.toasts()[0].querySelector(".toast-message")?.textContent).toBe(
+      "Couldn't acknowledge alert: Request timed out",
+    );
+    expect(view.queryByText("Alert acknowledged")).toBeNull();
+  });
+
+  it("falls back to the plain failure text when a rejection carries no message", async () => {
+    const view = renderQueue({
+      acknowledge: () => {
+        throw new Error("");
+      },
+    });
+    await acknowledgeFirst(view);
+    expect(view.toasts()[0].querySelector(".toast-message")?.textContent).toBe("Couldn't acknowledge alert.");
+    expect(view.listed()).toEqual(["Rule A", "Rule B"]);
+  });
+
+  it("does not restore the alert when Undo comes back as an error result", async () => {
+    const view = renderQueue({
+      acknowledge: () => ok({ success: true, alertId: "a1" }),
+      unacknowledge: () => errorResult(NOT_REOPENED),
+    });
+    await acknowledgeFirst(view);
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Undo" }));
+    });
+
+    expect(view.listed()).toEqual(["Rule B"]);
+    expect(view.queryByText("Alert restored")).toBeNull();
+    const danger = view.toasts().filter((t) => t.classList.contains("toast-tone-danger"));
+    expect(danger.map((t) => t.querySelector(".toast-message")?.textContent)).toEqual([NOT_REOPENED]);
+  });
+
+  it("does not restore the alert when Undo is rejected", async () => {
+    const view = renderQueue({
+      acknowledge: () => ok({ success: true, alertId: "a1" }),
+      unacknowledge: () => {
+        throw new Error("Not connected");
+      },
+    });
+    await acknowledgeFirst(view);
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Undo" }));
+    });
+
+    expect(view.listed()).toEqual(["Rule B"]);
+    expect(view.queryByText("Alert restored")).toBeNull();
+    expect(view.getByText("Couldn't undo: Not connected")).toBeTruthy();
   });
 });

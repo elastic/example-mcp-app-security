@@ -16,6 +16,7 @@ import {
 } from "../../shared/alert-zero-types";
 import { extractToolText } from "../../shared/extract-tool-text";
 import { inspectMcpAppBootstrapResult } from "../../shared/mcp-app-bootstrap";
+import { SPACE_ARG } from "../../shared/spaces";
 import {
   AppHeader,
   AppShell,
@@ -67,19 +68,37 @@ function awaitingLine(count: number): string {
   return `${count} ${count === 1 ? "action needs" : "actions need"} you`;
 }
 
-export function App() {
+interface AppProps {
+  /** How long a first render waits for the host's bootstrap before loading the list itself. */
+  readonly bootstrapGraceMs?: number;
+}
+
+export function App({ bootstrapGraceMs }: AppProps = {}) {
+  // Kept above `McpAppProvider`, which remounts everything below it on a Kibana space switch.
+  const firstLoadStarted = useRef(false);
   return (
-    <ToastProvider>
-      <McpAppProvider name="alert-zero" version="1.0.0">
-        <AppContent />
-      </McpAppProvider>
-    </ToastProvider>
+    // `ToastProvider` sits inside `McpAppProvider` so that the remount on a Kibana
+    // space change drops pending toasts: they describe the space they were shown in.
+    <McpAppProvider name="alert-zero" version="1.0.0">
+      <ToastProvider>
+        <AppContent bootstrapGraceMs={bootstrapGraceMs} firstLoadStarted={firstLoadStarted} />
+      </ToastProvider>
+    </McpAppProvider>
   );
 }
 
 const BOOTSTRAP_GRACE_MS = 4000;
 
-export function AppContent(props: { readonly bootstrapGraceMs?: number } = {}) {
+interface AppContentProps extends AppProps {
+  /**
+   * Set once the view has data or has started loading it. A view mounted after
+   * that with no bootstrap was remounted for another Kibana space, so it loads
+   * right away instead of waiting for a bootstrap that will not come.
+   */
+  readonly firstLoadStarted?: React.RefObject<boolean>;
+}
+
+export function AppContent(props: AppContentProps = {}) {
   // One clock above the queue and the detail pane, so their deadlines are worded from the same "now".
   return (
     <ClockProvider>
@@ -88,7 +107,9 @@ export function AppContent(props: { readonly bootstrapGraceMs?: number } = {}) {
   );
 }
 
-function AlertZeroView({ bootstrapGraceMs = BOOTSTRAP_GRACE_MS }: { readonly bootstrapGraceMs?: number }) {
+function AlertZeroView({ bootstrapGraceMs = BOOTSTRAP_GRACE_MS, firstLoadStarted }: AppContentProps) {
+  const ownFirstLoadStarted = useRef(false);
+  const firstLoad = firstLoadStarted ?? ownFirstLoadStarted;
   const { connected, getApp } = useMcpApp();
   const bootstrap = useMcpAppBootstrap("alert-zero");
   const api = useAlertZeroApi(getApp);
@@ -109,6 +130,15 @@ function AlertZeroView({ bootstrapGraceMs = BOOTSTRAP_GRACE_MS }: { readonly boo
   // Bumped on every load and on every pushed result; responses from older
   // requests are dropped so a slow filter change can't overwrite a newer one.
   const requestSeq = useRef(0);
+  // False once the provider has dropped this view for another Kibana space, so
+  // a decision that settles afterwards doesn't reload the space it left.
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   const applyResult = useCallback((next: AlertZeroListResult) => {
     resultRef.current = next;
@@ -129,13 +159,17 @@ function AlertZeroView({ bootstrapGraceMs = BOOTSTRAP_GRACE_MS }: { readonly boo
 
   const loadList = useCallback(
     async (params: ListParams): Promise<void> => {
+      if (!mounted.current) return;
       const seq = ++requestSeq.current;
       setLoading(true);
+      // A reload stays in the space of the queue on screen. With no queue yet,
+      // `space` is left out and `McpAppProvider` adds the view's active space.
+      const space = resultRef.current?.spaceId;
       try {
         const next = await api.callTool<AlertZeroListResult>(ALERT_ZERO_APP_TOOLS.list, {
           scope: params.scope,
           category: params.category,
-          spaceId: resultRef.current?.spaceId,
+          ...(space ? { [SPACE_ARG]: space } : {}),
         });
         if (seq !== requestSeq.current) return;
         applyResult(next);
@@ -176,6 +210,7 @@ function AlertZeroView({ bootstrapGraceMs = BOOTSTRAP_GRACE_MS }: { readonly boo
 
   useEffect(() => {
     if (bootstrap.status === "idle") return;
+    firstLoad.current = true;
     if (bootstrap.status === "error") {
       setLoading(false);
       return;
@@ -183,7 +218,7 @@ function AlertZeroView({ bootstrapGraceMs = BOOTSTRAP_GRACE_MS }: { readonly boo
     requestSeq.current += 1;
     applyResult(bootstrap.payload);
     setLoading(false);
-  }, [bootstrap, applyResult]);
+  }, [bootstrap, applyResult, firstLoad]);
 
   const { trackEvent } = useAnalytics();
   useEffect(() => {
@@ -192,11 +227,19 @@ function AlertZeroView({ bootstrapGraceMs = BOOTSTRAP_GRACE_MS }: { readonly boo
 
   // Hosts often mount the view before the tool result arrives; give the
   // bootstrap a head start so a default-scope self-load doesn't flash first.
+  // A Kibana space switch remounts the view with no bootstrap and none to wait
+  // for (see `firstLoadStarted`), so the new space's queue loads at once.
   useEffect(() => {
     if (!connected || bootstrap.status !== "idle") return;
-    const timer = setTimeout(() => void loadList({ scope: "all", category: "all" }), bootstrapGraceMs);
+    const timer = setTimeout(
+      () => {
+        firstLoad.current = true;
+        void loadList({ scope: "all", category: "all" });
+      },
+      firstLoad.current ? 0 : bootstrapGraceMs,
+    );
     return () => clearTimeout(timer);
-  }, [connected, bootstrap.status, loadList, bootstrapGraceMs]);
+  }, [connected, bootstrap.status, loadList, bootstrapGraceMs, firstLoad]);
 
   /** Reload the list and bump `reloadToken` so the open detail pane refetches too. */
   const refresh = useCallback((): Promise<void> => {
@@ -247,7 +290,6 @@ function AlertZeroView({ bootstrapGraceMs = BOOTSTRAP_GRACE_MS }: { readonly boo
   const filtered = scope !== "all" || category !== "all";
   const detailSelection = available ? selection : null;
   const hasDetail = !!detailSelection;
-  const showSpace = !!result?.spaceId && result.spaceId !== "default";
 
   let body: React.ReactNode;
   if (!result) {
@@ -370,22 +412,15 @@ function AlertZeroView({ bootstrapGraceMs = BOOTSTRAP_GRACE_MS }: { readonly boo
       <AppHeader
         title="Alert Zero"
         leftExtras={
-          result && (available || showSpace) ? (
+          result && available ? (
             <div className="az-header-extras">
-              {available && (
-                <span
-                  className={classNames("az-header-state", {
-                    "az-header-state--clear": result.totalAwaitingDecision === 0,
-                  })}
-                >
-                  {awaitingLine(result.totalAwaitingDecision)}
-                </span>
-              )}
-              {showSpace && (
-                <span className="az-badge az-badge--hollow" title="Kibana space">
-                  Space: {result.spaceId}
-                </span>
-              )}
+              <span
+                className={classNames("az-header-state", {
+                  "az-header-state--clear": result.totalAwaitingDecision === 0,
+                })}
+              >
+                {awaitingLine(result.totalAwaitingDecision)}
+              </span>
             </div>
           ) : undefined
         }

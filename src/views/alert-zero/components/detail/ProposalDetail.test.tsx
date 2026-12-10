@@ -149,8 +149,8 @@ describe("ProposalDetail — field coverage", () => {
     const api = makeApi();
     const { container } = renderDetail(api);
     await waitForLoaded(container);
-    expect(api.callTool).toHaveBeenCalledWith(ALERT_ZERO_APP_TOOLS.detail, { proposalId: "prop-current-0002", spaceId: "soc-space" });
-    expect(api.callTool).toHaveBeenCalledWith(ALERT_ZERO_APP_TOOLS.investigation, { conversationId: "conv-1234", spaceId: "soc-space" });
+    expect(api.callTool).toHaveBeenCalledWith(ALERT_ZERO_APP_TOOLS.detail, { proposalId: "prop-current-0002", space: "soc-space" });
+    expect(api.callTool).toHaveBeenCalledWith(ALERT_ZERO_APP_TOOLS.investigation, { conversationId: "conv-1234", space: "soc-space" });
   });
 
   it("renders the header from the card before the detail call returns", () => {

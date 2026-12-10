@@ -65,6 +65,28 @@
   margin: 0;
 }
 
+/* Static "this view writes to space X" line. Shown only outside the configured
+   space; colours match the other views' "viewing another space" pill. */
+.sample-header-space {
+  min-width: 0;
+  max-width: 50%;
+  padding: 3px 10px;
+  border: 1px solid #3b5b8f;
+  border-radius: 999px;
+  background: rgba(97, 162, 255, 0.08);
+  font-size: 12px;
+  line-height: 16px;
+  color: #b9b9ae;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sample-header-space strong {
+  color: #e6e6e5;
+  font-weight: 600;
+}
+
 /* ─── Body ─── */
 
 .sample-body {

@@ -9,6 +9,7 @@ import { describe, it, expect } from "vitest";
 import axios from "axios";
 import { AlertZeroClient } from "./alertZeroClient.js";
 import { KibanaHttpError } from "../kibana-client/kibana-http-error.js";
+import { runInSpace } from "../shared/space-context.js";
 import type { AlertZeroCategory } from "../../shared/alert-zero-types.js";
 import {
   createMockEsClient,
@@ -27,42 +28,73 @@ function setup() {
 }
 
 describe("AlertZeroClient", () => {
-  describe("space prefix", () => {
-    it("omits the prefix for the default space and when no space is given", async () => {
-      const { kibanaClient, client } = setup();
-      kibanaClient.get.mockResolvedValue(dataEnvelope({ total: 1 }));
+  it("getInvestigationsCount GETs the availability probe", async () => {
+    const { kibanaClient, client } = setup();
+    kibanaClient.get.mockResolvedValueOnce(dataEnvelope({ total: 0 }));
 
+    const out = await client.getInvestigationsCount();
+
+    expect(kibanaClient.get).toHaveBeenCalledWith("/internal/alertzero/investigations/count", {
+      headers: V1_HEADERS,
+    });
+    expect(out).toEqual({ total: 0 });
+  });
+
+  // The Kibana client adds `/s/<space>` to every path, so a prefix here would double it.
+  it("passes Kibana space-less paths whatever the current space is", async () => {
+    const { kibanaClient, client } = setup();
+    kibanaClient.get.mockResolvedValue(dataEnvelope({}));
+    kibanaClient.post.mockResolvedValue(dataEnvelope({}));
+    const page = { size: 10, from: 0 };
+
+    await runInSpace("soc", async () => {
       await client.getInvestigationsCount();
-      await client.getInvestigationsCount("default");
-
-      expect(kibanaClient.get).toHaveBeenNthCalledWith(1, "/internal/alertzero/investigations/count", {
-        headers: V1_HEADERS,
-      });
-      expect(kibanaClient.get).toHaveBeenNthCalledWith(2, "/internal/alertzero/investigations/count", {
-        headers: V1_HEADERS,
-      });
+      await client.getCapabilities();
+      await client.getSpace("soc");
+      await client.getAlertZeroSetting();
+      await client.getProposalsByCategory("respond", page);
+      await client.getProposal("p1");
+      await client.listProposalsByConversation("c1", page);
+      await client.listInvestigations(["c1"]);
+      await client.getConversation("c1");
+      await client.getConversationAttachments("c1");
+      await client.getCurrentUserProfile();
+      await client.bulkGetUserProfiles(["u1"]);
+      await client.approveProposal("p1", {});
+      await client.dismissProposal("p1", { dismissReason: "duplicate" });
+      await client.getRuleById("so-1");
+      await client.getRuleByRuleId("sig-1");
     });
 
-    it("prefixes /s/<space> (URI-encoded) for other spaces", async () => {
-      const { kibanaClient, client } = setup();
-      kibanaClient.get.mockResolvedValueOnce(dataEnvelope({ total: 0 }));
-
-      const out = await client.getInvestigationsCount("my space");
-
-      expect(kibanaClient.get).toHaveBeenCalledWith("/s/my%20space/internal/alertzero/investigations/count", {
-        headers: V1_HEADERS,
-      });
-      expect(out).toEqual({ total: 0 });
-    });
+    expect(kibanaClient.get.mock.calls.map(([url]) => url)).toEqual([
+      "/internal/alertzero/investigations/count",
+      "/api/spaces/space/soc",
+      "/api/kibana/settings",
+      "/internal/alertzero/proposals/category/respond",
+      "/internal/proposals/p1",
+      "/internal/proposals",
+      "/internal/investigations/investigations",
+      "/api/agent_builder/conversations/c1",
+      "/api/agent_builder/conversations/c1/attachments",
+      "/internal/security/user_profile",
+      "/api/detection_engine/rules",
+      "/api/detection_engine/rules",
+    ]);
+    expect(kibanaClient.post.mock.calls.map(([url]) => url)).toEqual([
+      "/api/core/capabilities",
+      "/internal/security/user_profile/_bulk_get",
+      "/internal/proposals/p1/approve",
+      "/internal/proposals/p1/dismiss",
+    ]);
   });
 
   it("getCapabilities POSTs an empty applications list without a version header", async () => {
     const { kibanaClient, client } = setup();
     kibanaClient.post.mockResolvedValueOnce(dataEnvelope({ alertzero: { show: true } }));
 
-    const caps = await client.getCapabilities("sec");
+    const caps = await client.getCapabilities();
 
-    expect(kibanaClient.post).toHaveBeenCalledWith("/s/sec/api/core/capabilities", { applications: [] });
+    expect(kibanaClient.post).toHaveBeenCalledWith("/api/core/capabilities", { applications: [] });
     expect(caps).toEqual({ alertzero: { show: true } });
   });
 
@@ -87,11 +119,9 @@ describe("AlertZeroClient", () => {
         dataEnvelope({ settings: { "securitySolution:enableAlertZero": { userValue: true } } })
       );
 
-      await expect(client.getAlertZeroSetting("sec")).resolves.toBe(true);
       await expect(client.getAlertZeroSetting()).resolves.toBe(true);
 
-      expect(kibanaClient.get).toHaveBeenNthCalledWith(1, "/s/sec/api/kibana/settings");
-      expect(kibanaClient.get).toHaveBeenNthCalledWith(2, "/api/kibana/settings");
+      expect(kibanaClient.get).toHaveBeenCalledExactlyOnceWith("/api/kibana/settings");
     });
 
     it.each([
@@ -103,7 +133,7 @@ describe("AlertZeroClient", () => {
       const { kibanaClient, client } = setup();
       kibanaClient.get.mockResolvedValueOnce(dataEnvelope(body));
 
-      await expect(client.getAlertZeroSetting("sec")).resolves.toBe(false);
+      await expect(client.getAlertZeroSetting()).resolves.toBe(false);
     });
 
     it("is undefined when the response carries no settings, and rethrows errors", async () => {
@@ -113,9 +143,9 @@ describe("AlertZeroClient", () => {
         .mockResolvedValueOnce(dataEnvelope(undefined))
         .mockRejectedValueOnce(new KibanaHttpError("Kibana [test] 403: {}", 403));
 
-      await expect(client.getAlertZeroSetting("sec")).resolves.toBeUndefined();
-      await expect(client.getAlertZeroSetting("sec")).resolves.toBeUndefined();
-      await expect(client.getAlertZeroSetting("sec")).rejects.toThrow("403");
+      await expect(client.getAlertZeroSetting()).resolves.toBeUndefined();
+      await expect(client.getAlertZeroSetting()).resolves.toBeUndefined();
+      await expect(client.getAlertZeroSetting()).rejects.toThrow("403");
     });
   });
 
@@ -128,9 +158,9 @@ describe("AlertZeroClient", () => {
       };
       kibanaClient.get.mockResolvedValueOnce(dataEnvelope(body));
 
-      const out = await client.listInvestigations(["c1", "c2"], "sec");
+      const out = await client.listInvestigations(["c1", "c2"]);
 
-      expect(kibanaClient.get).toHaveBeenCalledWith("/s/sec/internal/investigations/investigations", {
+      expect(kibanaClient.get).toHaveBeenCalledWith("/internal/investigations/investigations", {
         params: { id: ["c1", "c2"], per_page: 100 },
         paramsSerializer: { indexes: null },
         headers: V1_HEADERS,
@@ -152,7 +182,7 @@ describe("AlertZeroClient", () => {
     it("doesn't call Kibana with no ids, because the route would then list every investigation", async () => {
       const { kibanaClient, client } = setup();
 
-      await expect(client.listInvestigations([], "sec")).resolves.toEqual({ results: [] });
+      await expect(client.listInvestigations([])).resolves.toEqual({ results: [] });
       expect(kibanaClient.get).not.toHaveBeenCalled();
     });
   });
@@ -164,14 +194,14 @@ describe("AlertZeroClient", () => {
       kibanaClient.post.mockResolvedValue(dataEnvelope({}));
 
       await client.getProposal("a/b");
-      await client.getConversation("c d", "sec");
+      await client.getConversation("c d");
       await client.getConversationAttachments("c/../d");
       await client.approveProposal("a/b", {});
       await client.dismissProposal("a?b", { dismissReason: "duplicate" });
 
       expect(kibanaClient.get.mock.calls.map(([url]) => url)).toEqual([
         "/internal/proposals/a%2Fb",
-        "/s/sec/api/agent_builder/conversations/c%20d",
+        "/api/agent_builder/conversations/c%20d",
         "/api/agent_builder/conversations/c%2F..%2Fd/attachments",
       ]);
       expect(kibanaClient.post.mock.calls.map(([url]) => url)).toEqual([
@@ -201,9 +231,9 @@ describe("AlertZeroClient", () => {
     const { kibanaClient, client } = setup();
     kibanaClient.get.mockResolvedValueOnce(dataEnvelope({ proposals: [], total: 0 }));
 
-    await client.getProposalsByCategory("respond", { size: 100, from: 200 }, "sec");
+    await client.getProposalsByCategory("respond", { size: 100, from: 200 });
 
-    expect(kibanaClient.get).toHaveBeenCalledWith("/s/sec/internal/alertzero/proposals/category/respond", {
+    expect(kibanaClient.get).toHaveBeenCalledWith("/internal/alertzero/proposals/category/respond", {
       params: { size: 100, from: 200 },
       headers: V1_HEADERS,
     });
@@ -223,23 +253,23 @@ describe("AlertZeroClient", () => {
     const { kibanaClient, client } = setup();
     kibanaClient.get.mockResolvedValue(dataEnvelope({ id: "p1" }));
 
-    await client.getProposal("p1", "sec", { timeoutMs: 4_250 });
-    await client.getProposal("p1", "sec", {});
+    await client.getProposal("p1", { timeoutMs: 4_250 });
+    await client.getProposal("p1", {});
 
-    expect(kibanaClient.get).toHaveBeenNthCalledWith(1, "/s/sec/internal/proposals/p1", {
+    expect(kibanaClient.get).toHaveBeenNthCalledWith(1, "/internal/proposals/p1", {
       headers: V1_HEADERS,
       timeout: 4_250,
     });
-    expect(kibanaClient.get).toHaveBeenNthCalledWith(2, "/s/sec/internal/proposals/p1", { headers: V1_HEADERS });
+    expect(kibanaClient.get).toHaveBeenNthCalledWith(2, "/internal/proposals/p1", { headers: V1_HEADERS });
   });
 
   it("listProposalsByConversation filters by conversationId without excludeSuperseded", async () => {
     const { kibanaClient, client } = setup();
     kibanaClient.get.mockResolvedValueOnce(dataEnvelope({ proposals: [], total: 0 }));
 
-    await client.listProposalsByConversation("c1", { size: 100, from: 0 }, "sec");
+    await client.listProposalsByConversation("c1", { size: 100, from: 0 });
 
-    expect(kibanaClient.get).toHaveBeenCalledWith("/s/sec/internal/proposals", {
+    expect(kibanaClient.get).toHaveBeenCalledWith("/internal/proposals", {
       params: { conversationId: "c1", size: 100, from: 0 },
       headers: V1_HEADERS,
     });
@@ -249,9 +279,9 @@ describe("AlertZeroClient", () => {
     const { kibanaClient, client } = setup();
     kibanaClient.get.mockResolvedValueOnce(dataEnvelope({ id: "c1" }));
 
-    await client.getConversation("c1", "sec");
+    await client.getConversation("c1");
 
-    expect(kibanaClient.get).toHaveBeenCalledWith("/s/sec/api/agent_builder/conversations/c1", {
+    expect(kibanaClient.get).toHaveBeenCalledWith("/api/agent_builder/conversations/c1", {
       headers: PUBLIC_HEADERS,
     });
   });
@@ -283,9 +313,9 @@ describe("AlertZeroClient", () => {
     const { kibanaClient, client } = setup();
     kibanaClient.post.mockResolvedValueOnce(dataEnvelope([{ uid: "u1" }]));
 
-    await client.bulkGetUserProfiles(["u1", "u2"], "sec");
+    await client.bulkGetUserProfiles(["u1", "u2"]);
 
-    expect(kibanaClient.post).toHaveBeenCalledWith("/s/sec/internal/security/user_profile/_bulk_get", {
+    expect(kibanaClient.post).toHaveBeenCalledWith("/internal/security/user_profile/_bulk_get", {
       uids: ["u1", "u2"],
       dataPath: "avatar",
     });
@@ -295,10 +325,10 @@ describe("AlertZeroClient", () => {
     const { kibanaClient, client } = setup();
     kibanaClient.post.mockResolvedValueOnce(dataEnvelope({ id: "p1" }));
 
-    await client.approveProposal("p1", { actionInput: { a: 1 }, rationale: "ok" }, "sec");
+    await client.approveProposal("p1", { actionInput: { a: 1 }, rationale: "ok" });
 
     expect(kibanaClient.post).toHaveBeenCalledWith(
-      "/s/sec/internal/proposals/p1/approve",
+      "/internal/proposals/p1/approve",
       { actionInput: { a: 1 }, rationale: "ok" },
       { headers: V1_HEADERS }
     );
@@ -321,10 +351,10 @@ describe("AlertZeroClient", () => {
     const { kibanaClient, client } = setup();
     kibanaClient.get.mockResolvedValue(dataEnvelope({ id: "r" }));
 
-    await client.getRuleById("so-1", "sec");
+    await client.getRuleById("so-1");
     await client.getRuleByRuleId("sig-1");
 
-    expect(kibanaClient.get).toHaveBeenNthCalledWith(1, "/s/sec/api/detection_engine/rules", {
+    expect(kibanaClient.get).toHaveBeenNthCalledWith(1, "/api/detection_engine/rules", {
       params: { id: "so-1" },
       headers: PUBLIC_HEADERS,
     });
@@ -334,20 +364,67 @@ describe("AlertZeroClient", () => {
     });
   });
 
-  it("searchAlertsByIds POSTs an ids query with _source filtering to every alerts index", async () => {
+  it("searchAlertsByIds POSTs an ids query with _source filtering to the current space's alerts index", async () => {
     const { esClient, client } = setup();
     esClient.post.mockResolvedValueOnce(
       dataEnvelope({ hits: { hits: [{ _id: "a", _index: "i", _source: {} }] } })
     );
 
-    const hits = await client.searchAlertsByIds(["a", "b"], ["host.name"]);
+    const hits = await runInSpace("soc", () => client.searchAlertsByIds(["a", "b"], ["host.name"]));
 
     expect(esClient.post).toHaveBeenCalledWith(
-      "/.alerts-security.alerts-*/_search",
+      "/.alerts-security.alerts-soc/_search",
       { size: 2, query: { ids: { values: ["a", "b"] } }, _source: ["host.name"] },
       { params: { ignore_unavailable: "true", allow_no_indices: "true" } }
     );
     expect(hits).toEqual([{ _id: "a", _index: "i", _source: {} }]);
+  });
+
+  describe("the alert searches' index", () => {
+    const NO_HITS = dataEnvelope({ hits: { hits: [] } });
+
+    it("is the default space's outside a tool call", async () => {
+      const { esClient, client } = setup();
+      esClient.post.mockResolvedValue(NO_HITS);
+
+      await client.searchAlertsByIds(["a"], []);
+      await client.searchAlertsByTags(["t"], [], 1);
+
+      expect(esClient.post.mock.calls.map(([url]) => url)).toEqual([
+        "/.alerts-security.alerts-default/_search",
+        "/.alerts-security.alerts-default/_search",
+      ]);
+    });
+
+    it("follows the space of each call, and is never the wildcard that mixes every space's alerts", async () => {
+      const { esClient, client } = setup();
+      esClient.post.mockResolvedValue(NO_HITS);
+
+      await runInSpace("soc", () => client.searchAlertsByIds(["a"], []));
+      await runInSpace("ops", () => client.searchAlertsByTags(["t"], [], 1));
+      await runInSpace("hr-apac", () => client.searchAlertsByIds(["a"], []));
+
+      const urls = esClient.post.mock.calls.map(([url]) => url as string);
+      expect(urls).toEqual([
+        "/.alerts-security.alerts-soc/_search",
+        "/.alerts-security.alerts-ops/_search",
+        "/.alerts-security.alerts-hr-apac/_search",
+      ]);
+      for (const url of urls) expect(url).not.toContain("*");
+    });
+
+    // With these a space whose alerts index Kibana hasn't created yet answers "no hits", not a 404.
+    it("is searched with missing indices ignored", async () => {
+      const { esClient, client } = setup();
+      esClient.post.mockResolvedValue(NO_HITS);
+
+      await client.searchAlertsByIds(["a"], []);
+      await client.searchAlertsByTags(["t"], [], 1);
+
+      for (const [, , config] of esClient.post.mock.calls) {
+        expect(config).toEqual({ params: { ignore_unavailable: "true", allow_no_indices: "true" } });
+      }
+    });
   });
 
   describe("searchAlertsByTags", () => {
@@ -356,10 +433,12 @@ describe("AlertZeroClient", () => {
       const hit = { _id: "a", _index: "i", _source: { "host.name": "WIN-01" } };
       esClient.post.mockResolvedValueOnce(dataEnvelope({ hits: { total: { value: 37, relation: "eq" }, hits: [hit] } }));
 
-      const out = await client.searchAlertsByTags(["az:triage_investigation:c1", "other"], ["host.name"], 25);
+      const out = await runInSpace("soc", () =>
+        client.searchAlertsByTags(["az:triage_investigation:c1", "other"], ["host.name"], 25)
+      );
 
       expect(esClient.post).toHaveBeenCalledWith(
-        "/.alerts-security.alerts-*/_search",
+        "/.alerts-security.alerts-soc/_search",
         {
           size: 25,
           query: { terms: { "kibana.alert.workflow_tags": ["az:triage_investigation:c1", "other"] } },
@@ -385,9 +464,9 @@ describe("AlertZeroClient", () => {
   });
 
   describe("canReadAlertsIndex", () => {
-    const INDEX = ".alerts-security.alerts-ad-ab";
+    const INDEX = ".alerts-security.alerts-hr-apac";
 
-    it("asks Elasticsearch whether the key has read on the space's alerts index", async () => {
+    it("asks Elasticsearch whether the key has read on the current space's alerts index", async () => {
       const { esClient, kibanaClient, client } = setup();
       esClient.post.mockResolvedValueOnce(
         dataEnvelope({
@@ -399,7 +478,7 @@ describe("AlertZeroClient", () => {
         })
       );
 
-      await expect(client.canReadAlertsIndex("ad-ab")).resolves.toBe(true);
+      await expect(runInSpace("hr-apac", () => client.canReadAlertsIndex())).resolves.toBe(true);
 
       expect(esClient.post).toHaveBeenCalledWith("/_security/user/_has_privileges", {
         index: [{ names: [INDEX], privileges: ["read"] }],
@@ -407,11 +486,11 @@ describe("AlertZeroClient", () => {
       expect(kibanaClient.post).not.toHaveBeenCalled();
     });
 
-    it("names the default space's index", async () => {
+    it("names the default space's index outside a tool call", async () => {
       const { esClient, client } = setup();
       esClient.post.mockResolvedValueOnce(dataEnvelope({ has_all_requested: true }));
 
-      await client.canReadAlertsIndex("default");
+      await client.canReadAlertsIndex();
 
       expect(esClient.post.mock.calls[0][1]).toEqual({
         index: [{ names: [".alerts-security.alerts-default"], privileges: ["read"] }],
@@ -430,14 +509,14 @@ describe("AlertZeroClient", () => {
       const { esClient, client } = setup();
       esClient.post.mockResolvedValueOnce(dataEnvelope(body));
 
-      await expect(client.canReadAlertsIndex("ad-ab")).resolves.toBe(expected);
+      await expect(runInSpace("hr-apac", () => client.canReadAlertsIndex())).resolves.toBe(expected);
     });
 
     it("rethrows a failed check", async () => {
       const { esClient, client } = setup();
       esClient.post.mockRejectedValueOnce(new Error("Elasticsearch [test] 500: {}"));
 
-      await expect(client.canReadAlertsIndex("ad-ab")).rejects.toThrow("500");
+      await expect(runInSpace("hr-apac", () => client.canReadAlertsIndex())).rejects.toThrow("500");
     });
   });
 });

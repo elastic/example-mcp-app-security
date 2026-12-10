@@ -9,6 +9,7 @@ import { describe, it, expect, vi } from "vitest";
 import { AttackDiscoveryService } from "./attackDiscoveryService.js";
 import { createMockAttackDiscoveryClient } from "../../test/helpers/mockServiceClients.js";
 import type { AttackDiscovery } from "../client/attackDiscoveryClient.js";
+import { runInSpace } from "../shared/space-context.js";
 
 const SCHEDULED_INDEX = ".alerts-security.attack.discovery.alerts-default";
 const ADHOC_INDEX = ".adhoc.alerts-security.attack.discovery.alerts-default";
@@ -143,6 +144,183 @@ describe("AttackDiscoveryService", () => {
       const out = await service.acknowledgeDiscoveries(["d1"]);
 
       expect(out).toEqual({ updated: 2 });
+    });
+
+    const MISSING_INDEX = new Error(
+      'Elasticsearch [primary] 404: {"error":{"type":"index_not_found_exception","reason":"no such index"},"status":404}'
+    );
+
+    it("names every id as not found when neither index updated anything", async () => {
+      const attackDiscoveryClient = createMockAttackDiscoveryClient();
+      vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+        .mockResolvedValueOnce({ updated: 0 })
+        .mockRejectedValueOnce(MISSING_INDEX);
+
+      const service = new AttackDiscoveryService({ attackDiscoveryClient });
+      const out = await service.acknowledgeDiscoveries(["d1", "d2", "d1"]);
+
+      expect(out).toEqual({ updated: 0, notFound: ["d1", "d2"] });
+      expect(attackDiscoveryClient.findExistingIds).not.toHaveBeenCalled();
+    });
+
+    it("reads a space with neither index as holding none of the discoveries", async () => {
+      const attackDiscoveryClient = createMockAttackDiscoveryClient();
+      vi.mocked(attackDiscoveryClient.acknowledgeOnIndex).mockRejectedValue(MISSING_INDEX);
+
+      const service = new AttackDiscoveryService({ attackDiscoveryClient });
+
+      await expect(service.acknowledgeDiscoveries(["d1"])).resolves.toEqual({ updated: 0, notFound: ["d1"] });
+    });
+
+    it("throws the failure, rather than calling the ids not found, when nothing was updated because an index failed", async () => {
+      const attackDiscoveryClient = createMockAttackDiscoveryClient();
+      const forbidden = new Error('Elasticsearch [primary] 403: {"error":{"type":"security_exception"}}');
+      vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+        .mockRejectedValueOnce(forbidden)
+        .mockRejectedValueOnce(MISSING_INDEX);
+
+      const service = new AttackDiscoveryService({ attackDiscoveryClient });
+
+      await expect(service.acknowledgeDiscoveries(["d1"])).rejects.toBe(forbidden);
+    });
+
+    it("looks up which ids aren't in the space when only some were updated", async () => {
+      const attackDiscoveryClient = createMockAttackDiscoveryClient();
+      vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+        .mockResolvedValueOnce({ updated: 1 })
+        .mockResolvedValueOnce({ updated: 1 });
+      vi.mocked(attackDiscoveryClient.findExistingIds).mockResolvedValueOnce(["d1", "d3"]);
+
+      const service = new AttackDiscoveryService({ attackDiscoveryClient });
+      const out = await service.acknowledgeDiscoveries(["d1", "d2", "d3"]);
+
+      expect(out).toEqual({ updated: 2, notFound: ["d2"] });
+      expect(attackDiscoveryClient.findExistingIds).toHaveBeenCalledExactlyOnceWith(
+        [SCHEDULED_INDEX, ADHOC_INDEX],
+        ["d1", "d2", "d3"]
+      );
+    });
+
+    it("returns the count alone when the lookup of missing ids fails", async () => {
+      const attackDiscoveryClient = createMockAttackDiscoveryClient();
+      vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+        .mockResolvedValueOnce({ updated: 1 })
+        .mockResolvedValueOnce({ updated: 0 });
+      vi.mocked(attackDiscoveryClient.findExistingIds).mockRejectedValueOnce(new Error("es down"));
+
+      const service = new AttackDiscoveryService({ attackDiscoveryClient });
+
+      await expect(service.acknowledgeDiscoveries(["d1", "d2"])).resolves.toEqual({ updated: 1 });
+    });
+
+    describe("when one index updates and the other fails for a reason other than not existing", () => {
+      const esError = (status: number | "network", body: unknown): Error =>
+        new Error(`Elasticsearch [primary] ${status}: ${typeof body === "string" ? body : JSON.stringify(body)}`);
+      const FORBIDDEN = esError(403, {
+        error: {
+          root_cause: [{ type: "security_exception", reason: "action [indices:data/write/update/byquery] is unauthorized" }],
+          type: "security_exception",
+          reason: "action [indices:data/write/update/byquery] is unauthorized",
+        },
+        status: 403,
+      });
+
+      it("returns the count and the failure, without looking up or naming ids as not found", async () => {
+        const attackDiscoveryClient = createMockAttackDiscoveryClient();
+        vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+          .mockResolvedValueOnce({ updated: 1 })
+          .mockRejectedValueOnce(FORBIDDEN);
+        // The id that wasn't updated is in the index that refused the write, so a lookup would find both.
+        vi.mocked(attackDiscoveryClient.findExistingIds).mockResolvedValue(["d1", "d2"]);
+
+        const service = new AttackDiscoveryService({ attackDiscoveryClient });
+        const out = await service.acknowledgeDiscoveries(["d1", "d2"]);
+
+        expect(out).toEqual({
+          updated: 1,
+          failure: "Elasticsearch answered 403 (action [indices:data/write/update/byquery] is unauthorized)",
+        });
+        expect(out).not.toHaveProperty("notFound");
+        expect(attackDiscoveryClient.findExistingIds).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        [
+          "a 409",
+          esError(409, { error: { type: "version_conflict_engine_exception", reason: "version conflict, required seqNo [5]" }, status: 409 }),
+          "Elasticsearch answered 409 (version conflict, required seqNo [5])",
+        ],
+        [
+          "a 503",
+          esError(503, { error: { type: "unavailable_shards_exception", reason: "primary shard is not active." }, status: 503 }),
+          "Elasticsearch answered 503 (primary shard is not active)",
+        ],
+        ["a 502 from a proxy", esError(502, "<html><body><h1>502 Bad Gateway</h1></body></html>"), "Elasticsearch answered 502"],
+        ["a 500 with no reason", esError(500, {}), "Elasticsearch answered 500"],
+        ["a network failure", esError("network", JSON.stringify("socket hang up")), "Elasticsearch couldn't be reached (socket hang up)"],
+        ["an error that isn't Elasticsearch's", new TypeError("boom"), "boom"],
+      ])("gives a short, plain reason for %s", async (_case, error, failure) => {
+        const attackDiscoveryClient = createMockAttackDiscoveryClient();
+        vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+          .mockResolvedValueOnce({ updated: 1 })
+          .mockRejectedValueOnce(error);
+
+        const service = new AttackDiscoveryService({ attackDiscoveryClient });
+
+        await expect(service.acknowledgeDiscoveries(["d1", "d2"])).resolves.toEqual({ updated: 1, failure });
+        expect(attackDiscoveryClient.findExistingIds).not.toHaveBeenCalled();
+      });
+
+      it("caps a long reason", async () => {
+        const attackDiscoveryClient = createMockAttackDiscoveryClient();
+        vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+          .mockResolvedValueOnce({ updated: 1 })
+          .mockRejectedValueOnce(esError(500, { error: { reason: "x".repeat(5_000) } }));
+
+        const service = new AttackDiscoveryService({ attackDiscoveryClient });
+        const out = await service.acknowledgeDiscoveries(["d1", "d2"]);
+
+        expect(out.failure).toBe(`Elasticsearch answered 500 (${"x".repeat(200)}…)`);
+      });
+
+      it("does the same when the first index fails and the second updates", async () => {
+        const attackDiscoveryClient = createMockAttackDiscoveryClient();
+        vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+          .mockRejectedValueOnce(FORBIDDEN)
+          .mockResolvedValueOnce({ updated: 2 });
+
+        const service = new AttackDiscoveryService({ attackDiscoveryClient });
+        const out = await service.acknowledgeDiscoveries(["d1", "d2", "d3"]);
+
+        expect(out).toEqual({
+          updated: 2,
+          failure: "Elasticsearch answered 403 (action [indices:data/write/update/byquery] is unauthorized)",
+        });
+        expect(attackDiscoveryClient.findExistingIds).not.toHaveBeenCalled();
+      });
+
+      it("is plain success when the index that answered updated every id", async () => {
+        const attackDiscoveryClient = createMockAttackDiscoveryClient();
+        vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+          .mockResolvedValueOnce({ updated: 2 })
+          .mockRejectedValueOnce(FORBIDDEN);
+
+        const service = new AttackDiscoveryService({ attackDiscoveryClient });
+
+        await expect(service.acknowledgeDiscoveries(["d1", "d2"])).resolves.toEqual({ updated: 2 });
+      });
+
+      it("still looks up the missing ids when the other index merely doesn't exist", async () => {
+        const attackDiscoveryClient = createMockAttackDiscoveryClient();
+        vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+          .mockResolvedValueOnce({ updated: 1 })
+          .mockRejectedValueOnce(MISSING_INDEX);
+        vi.mocked(attackDiscoveryClient.findExistingIds).mockResolvedValueOnce(["d1"]);
+
+        const service = new AttackDiscoveryService({ attackDiscoveryClient });
+
+        await expect(service.acknowledgeDiscoveries(["d1", "d2"])).resolves.toEqual({ updated: 1, notFound: ["d2"] });
+      });
     });
   });
 
@@ -661,6 +839,106 @@ describe("AttackDiscoveryService", () => {
         { id: "1", name: "Bedrock", actionTypeId: ".bedrock" },
         { id: "3", name: "GenAI", actionTypeId: ".gen-ai" },
       ]);
+    });
+  });
+
+  describe("Kibana spaces", () => {
+    const SOC_SCHEDULED = ".alerts-security.attack.discovery.alerts-soc";
+    const SOC_ADHOC = ".adhoc.alerts-security.attack.discovery.alerts-soc";
+
+    it("queries the scheduled + adhoc indices of the call's space, including the per-index fallback", async () => {
+      const attackDiscoveryClient = createMockAttackDiscoveryClient();
+      vi.mocked(attackDiscoveryClient.runEsql)
+        .mockRejectedValueOnce(new Error("multi-fails"))
+        .mockResolvedValueOnce(envelope(DISCOVERY_COLUMNS, [makeRow("d1")]))
+        .mockResolvedValueOnce(envelope(DISCOVERY_COLUMNS, [makeRow("d2")]));
+
+      const service = new AttackDiscoveryService({ attackDiscoveryClient });
+      const out = await runInSpace("soc", () => service.getDiscoveries({}));
+
+      expect(out.discoveries.map((d) => d.id)).toEqual(["d1", "d2"]);
+      const queries = vi
+        .mocked(attackDiscoveryClient.runEsql)
+        .mock.calls.map((c) => c[0]);
+      expect(queries[0]).toContain(
+        `FROM ${SOC_SCHEDULED}, ${SOC_ADHOC} METADATA _id`
+      );
+      expect(queries[1]).toContain(`FROM ${SOC_SCHEDULED} METADATA _id`);
+      expect(queries[1]).not.toContain(SOC_ADHOC);
+      expect(queries[2]).toContain(`FROM ${SOC_ADHOC} METADATA _id`);
+      expect(queries.join("\n")).not.toContain("-default");
+    });
+
+    it("acknowledges on the call's space indices", async () => {
+      const attackDiscoveryClient = createMockAttackDiscoveryClient();
+      vi.mocked(attackDiscoveryClient.acknowledgeOnIndex).mockResolvedValue({
+        updated: 1,
+      });
+
+      const service = new AttackDiscoveryService({ attackDiscoveryClient });
+      await runInSpace("soc", () => service.acknowledgeDiscoveries(["d1"]));
+
+      expect(
+        vi
+          .mocked(attackDiscoveryClient.acknowledgeOnIndex)
+          .mock.calls.map((c) => c[0])
+      ).toEqual([SOC_SCHEDULED, SOC_ADHOC]);
+    });
+
+    it.each([
+      ["default", ".alerts-security.alerts-default", "risk-score.risk-score-latest-default"],
+      ["soc", ".alerts-security.alerts-soc", "risk-score.risk-score-latest-soc"],
+    ])(
+      "scopes confidence alert and risk lookups to the %s space (no cross-space wildcard)",
+      async (spaceId, alertsIndex, riskIndex) => {
+        const attackDiscoveryClient = createMockAttackDiscoveryClient();
+        vi.mocked(attackDiscoveryClient.runEsql).mockResolvedValueOnce(
+          envelope(
+            ["_id", "kibana.alert.rule.name", "host.name", "user.name"],
+            [["a1", "RuleA", "h1", "u1"]]
+          )
+        );
+        vi.mocked(attackDiscoveryClient.runEsql).mockResolvedValue(
+          envelope([], [])
+        );
+
+        const service = new AttackDiscoveryService({ attackDiscoveryClient });
+        await runInSpace(spaceId, () =>
+          service.assessConfidence([
+            { ...emptyDiscovery, id: "d1", alertIds: ["a1"] },
+          ])
+        );
+
+        const queries = vi
+          .mocked(attackDiscoveryClient.runEsql)
+          .mock.calls.map((c) => c[0]);
+        expect(queries).toHaveLength(3);
+        expect(queries[0]).toContain(`FROM ${alertsIndex} METADATA _id`);
+        expect(queries[1]).toContain(`FROM ${alertsIndex}\n`);
+        expect(queries[2]).toContain(`FROM ${riskIndex}\n`);
+        expect(queries.join("\n")).not.toMatch(/alerts-\*|latest-\*/);
+      }
+    );
+
+    it("generates against the call's space alerts index", async () => {
+      const attackDiscoveryClient = createMockAttackDiscoveryClient();
+      vi.mocked(
+        attackDiscoveryClient.findAnonymizationFields
+      ).mockResolvedValueOnce({ data: [] });
+      vi.mocked(attackDiscoveryClient.generate).mockResolvedValueOnce({
+        execution_uuid: "exec-1",
+      });
+
+      const service = new AttackDiscoveryService({ attackDiscoveryClient });
+      await runInSpace("soc", () =>
+        service.generateAttackDiscovery({
+          connectorId: "c1",
+          actionTypeId: ".gen-ai",
+        })
+      );
+
+      const body = vi.mocked(attackDiscoveryClient.generate).mock.calls[0][0];
+      expect(body.alertsIndexPattern).toBe(".alerts-security.alerts-soc");
     });
   });
 });

@@ -19,6 +19,7 @@ import type {
   CasesService,
 } from "../elastic/service/index.js";
 import type { AnalyticsClient } from "../elastic/analytics/index.js";
+import { checkByIdWrite } from "./by-id-write.js";
 import { registerTrackedAppTool } from "./tracked-app-tool.js";
 import { resolveViewPath } from "./view-path.js";
 
@@ -291,8 +292,13 @@ export function registerAttackDiscoveryTools(
     },
     async ({ discoveryIds }) => {
       const result = await attackDiscoveryService.acknowledgeDiscoveries(discoveryIds);
+      const partial = checkByIdWrite(discoveryIds, result, {
+        one: "attack discovery",
+        many: "attack discoveries",
+        done: "acknowledged",
+      });
       return {
-        content: [{ type: "text" as const, text: JSON.stringify(result) }],
+        content: [{ type: "text" as const, text: JSON.stringify({ ...result, ...partial }) }],
       };
     }
   );

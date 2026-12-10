@@ -15,6 +15,7 @@ import {
   type ProposalWithMetadata,
 } from "../../../../shared/alert-zero-types";
 import type { ToastTone } from "../../../../shared/components";
+import { SPACE_ARG } from "../../../../shared/spaces";
 import { getProposalPhase, humanize, parseTime, readableExecutionError } from "../detail/helpers";
 
 export const RATIONALE_MAX = 4096;
@@ -142,12 +143,21 @@ export function validateDecline(reason: DismissReason, rationale: string): strin
   return validateRationale(rationale);
 }
 
+/**
+ * `spaceId` is the Kibana space the displayed proposal came from. It is always
+ * sent, so a decision never follows the view's active space to another one.
+ */
 export function approveArgs(
   proposal: Pick<Proposal, "id" | "actionInput">,
   rationale: string,
   spaceId: string,
 ): Record<string, unknown> {
-  return { proposalId: proposal.id, actionInput: proposal.actionInput, rationale: rationale.trim() || undefined, spaceId };
+  return {
+    proposalId: proposal.id,
+    actionInput: proposal.actionInput,
+    rationale: rationale.trim() || undefined,
+    [SPACE_ARG]: spaceId,
+  };
 }
 
 export function dismissArgs(
@@ -156,7 +166,7 @@ export function dismissArgs(
   rationale: string,
   spaceId: string,
 ): Record<string, unknown> {
-  return { proposalId, dismissReason, rationale: rationale.trim() || undefined, spaceId };
+  return { proposalId, dismissReason, rationale: rationale.trim() || undefined, [SPACE_ARG]: spaceId };
 }
 
 export type DecisionKind = "approve" | "dismiss";

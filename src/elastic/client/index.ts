@@ -89,3 +89,5 @@ export type {
   UserProfileSummary,
 } from "./alertZeroClient.js";
 export { AlertZeroClient } from "./alertZeroClient.js";
+export type { SpaceCountsAggResponse } from "./spacesClient.js";
+export { SpacesClient } from "./spacesClient.js";

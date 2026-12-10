@@ -33,7 +33,7 @@ from memory or describe proposals without calling the tool.
 | "unassigned proposals" | `review-alert-zero-proposals` with `scope: "unassigned"` |
 | "any respond actions waiting?" / "containment actions" | `review-alert-zero-proposals` with `category: "respond"` |
 | "what rule changes does it want?" | `review-alert-zero-proposals` with `category: "configure"` |
-| "proposals in the soc-emea space" | `review-alert-zero-proposals` with `spaceId: "soc-emea"` |
+| "proposals in the soc-emea space" | `review-alert-zero-proposals` with `space: "soc-emea"` |
 | "why does it want to isolate WIN-ANALYST01?" | `get-alert-zero-proposal` with the `proposalId` from the list |
 | "explain proposal 2" | `get-alert-zero-proposal` with the `id` of that row in the list |
 | "is Alert Zero on?" / "why can't I see proposals?" | `check-alert-zero-status` |
@@ -48,12 +48,25 @@ call it again only when the filters change.
 
 | Tool | Purpose |
 |------|---------|
-| `review-alert-zero-proposals` | Opens the interactive queue of proposals awaiting a decision, with a detail pane (every field, agent activity, evidence) and Approve/Decline buttons. Params: `scope` (`all` default, `mine`, `unassigned`), `category` (`all` default, `respond`, `investigate`, `configure`), `spaceId` |
-| `get-alert-zero-proposal` | Full detail of one proposal for explaining it: full `comment`, exact `actionInput`, action metadata, revision chain, sibling proposals, current rule state for rule actions, and an investigation digest (metadata, narration, attachments, enriched alerts). Params: `proposalId`, `spaceId` |
-| `check-alert-zero-status` | Whether Alert Zero is enabled and usable in a space, and if not, why and how to fix it. Param: `spaceId` |
+| `review-alert-zero-proposals` | Opens the interactive queue of proposals awaiting a decision, with a detail pane (every field, agent activity, evidence) and Approve/Decline buttons. Params: `scope` (`all` default, `mine`, `unassigned`), `category` (`all` default, `respond`, `investigate`, `configure`), `space` |
+| `get-alert-zero-proposal` | Full detail of one proposal for explaining it: full `comment`, exact `actionInput`, action metadata, revision chain, sibling proposals, current rule state for rule actions, and an investigation digest (metadata, narration, attachments, enriched alerts). Params: `proposalId`, `space` |
+| `check-alert-zero-status` | Whether Alert Zero is enabled and usable in a space, and if not, why and how to fix it. Param: `space` |
 
 The view also calls app-only tools (list, detail, investigation, approve, dismiss). Hosts hide them from you on
 purpose. If a host lists them anyway, do not call them.
+
+## Kibana spaces
+
+These tools act in the configured Kibana space unless you pass `space` (a space ID). Call `list-spaces` to see
+the spaces the API key can access and which one is configured. When the user names a space, or the view reports
+that the user switched space, pass the same `space` on every follow-up call until they switch back.
+
+- Alert Zero is enabled per space. In a space where it is off or unavailable, the review result's `status` says
+  so, and `check-alert-zero-status` with that `space` gives the reason and the fix.
+- A proposal belongs to one space. Pass `get-alert-zero-proposal` the same `space` as the review call that
+  listed the proposal.
+- The status and review results carry a `spaceId` field that names the space they come from (on `get-alert-zero-proposal` it is inside `proposal`). It is output, not a parameter.
+- `count-by-space` counts alerts and attack discoveries, not proposals.
 
 ## Summarizing the queue
 
@@ -176,7 +189,7 @@ space (Security, Observability, Elasticsearch, or Classic).
 | `plugin_disabled` | Alert Zero is not present in this Kibana. Its plugins are on by default outside Serverless, so one was turned off, or this is an older build | Check that `xpack.alertzero.enabled`, `xpack.proposals.enabled` and `xpack.agenticInvestigations.enabled` are not set to false in kibana.yml (older builds need them set to true), then restart Kibana. Serverless projects need the Security Complete tier |
 | `space_unsupported` | The space's solution view does not support Alert Zero, or the space hides the AlertZero feature. Current Kibana supports the Security and Classic solution views, and spaces with no solution view. Some builds support only Security | Use a space with the Security solution view, or change this space's solution view or feature visibility (Stack Management → Spaces). The reason says which applies |
 | `disabled_in_space` | The per-space Advanced Setting is off. It is off by default in every space. When the setting can't be read, the reason says the space's solution view may be the cause instead | Enable the `securitySolution:enableAlertZero` Advanced Setting (Stack Management → Advanced Settings) in that space |
-| `space_not_found` | The requested space doesn't exist | Check the space id (Stack Management → Spaces), or omit `spaceId` to use the default space |
+| `space_not_found` | The space the call ran in doesn't exist | Check the space id (`list-spaces`, or Stack Management → Spaces), or omit `space` to use the configured space. If the configured space is the one that doesn't exist, the `spaceId` in the server's cluster configuration is wrong |
 | `license` | Requires an Enterprise license | Upgrade to Enterprise or start a trial (Stack Management → License Management) |
 | `serverless_tier` | Requires the Security Complete subscription | Upgrade the Serverless project to the Security Complete tier |
 | `missing_privileges` | The API key's role lacks a Kibana feature privilege that Alert Zero needs, or the key can't see Alert Zero in that space | Grant AlertZero (Read), Proposed Actions (Read; All to approve or decline), Agent Builder (Read) and Agentic Investigations (Read) |

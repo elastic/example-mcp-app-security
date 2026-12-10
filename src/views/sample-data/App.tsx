@@ -16,6 +16,8 @@ import { SeverityChip } from "../../shared/components";
 import { useMcpApp, useMcpAppBootstrap, useMcpAppEvents } from "../../shared/hooks/useMcpApp";
 import { McpAppProvider } from "../../shared/hooks/McpAppProvider";
 import { useAnalytics } from "../../shared/hooks/useAnalytics";
+import { useSpaces } from "../../shared/hooks/useSpaces";
+import { spaceDisplayName } from "../../shared/space-calls";
 import { AppGlyph, SearchIcon } from "../../shared/components/icons/icons";
 import "./styles.css";
 
@@ -487,6 +489,50 @@ interface GenerateResult {
 }
 
 type Phase = "select" | "generating" | "done" | "error";
+type FailedAction = "generate" | "cleanup";
+
+function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+/**
+ * JSON payload of a tool call, or null when the result carries no text.
+ *
+ * Throws an `Error` with the server's message for an MCP error result
+ * (`isError: true`, plain text content) and for any other text that isn't a
+ * JSON object, so a refusal is shown to the user instead of being parsed as
+ * data. Call it inside a `try`, never inside a state updater: an updater runs
+ * during render, where a throw unmounts the whole view.
+ */
+function parseToolPayload(toolResult: unknown): Record<string, unknown> | null {
+  const text = extractCallResult(toolResult);
+  if (toolResult && typeof toolResult === "object" && (toolResult as { isError?: unknown }).isError) {
+    throw new Error(text || "The server returned an error without a message.");
+  }
+  if (!text) return null;
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(text);
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error(text);
+  return data as Record<string, unknown>;
+}
+
+function isGenerateResult(data: Record<string, unknown> | null): data is Record<string, unknown> & GenerateResult {
+  return !!data && typeof data.indexed === "number";
+}
+
+function isExistingData(data: Record<string, unknown> | null): data is Record<string, unknown> & SampleDataExistingData {
+  return (
+    !!data &&
+    typeof data.totalDocs === "number" &&
+    !!data.byScenario &&
+    typeof data.byScenario === "object"
+  );
+}
+
 type SeverityFilter = "all" | "critical" | "high" | "medium";
 
 const SEVERITY_FILTERS: { key: SeverityFilter; label: string }[] = [
@@ -504,7 +550,7 @@ export function App() {
   );
 }
 
-function AppContent() {
+export function AppContent() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<string | null>(null);
   const [count, setCount] = useState(50);
@@ -514,21 +560,31 @@ function AppContent() {
   const [currentScenario, setCurrentScenario] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [failedAction, setFailedAction] = useState<FailedAction>("generate");
   const [cleanupCount, setCleanupCount] = useState<number | null>(null);
   const [rulesCreated, setRulesCreated] = useState(0);
+  const [ruleErrors, setRuleErrors] = useState<string[]>([]);
   const [existingData, setExistingData] = useState<SampleDataExistingData | null>(null);
+  const [existingDataError, setExistingDataError] = useState<string | null>(null);
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>("all");
   const [searchInput, setSearchInput] = useState("");
 
   const loadExistingData = useCallback(async (app: McpApp) => {
     try {
       const toolResult = await app.callServerTool({ name: "check-existing-sample-data", arguments: {} });
-      const text = extractCallResult(toolResult);
-      if (text) setExistingData(JSON.parse(text));
-    } catch { /* cluster might not be reachable */ }
+      const data = parseToolPayload(toolResult);
+      if (isExistingData(data)) setExistingData(data);
+      setExistingDataError(null);
+    } catch (e) {
+      // The cluster might not be reachable, or the space not usable: say so, keep the view usable.
+      setExistingDataError(errorText(e));
+    }
   }, []);
 
   const { connected, getApp } = useMcpApp();
+  // No switcher here; the provider still routes every call to the active space.
+  const { configured: configuredSpace, active: activeSpace, spaces } = useSpaces();
+  const writesToOtherSpace = activeSpace !== "" && activeSpace !== configuredSpace;
   const bootstrap = useMcpAppBootstrap("sample-data");
   useMcpAppEvents({
     onToolResult: (toolResult) => {
@@ -597,7 +653,9 @@ function AppContent() {
     setPhase("generating");
     setResults([]);
     setErrorMsg(null);
+    setFailedAction("generate");
     setRulesCreated(0);
+    setRuleErrors([]);
     setStatusMessage(null);
 
     const scenarios = [...selected];
@@ -605,6 +663,7 @@ function AppContent() {
     try {
       if (createRulesEnabled) {
         let ruleTotal = 0;
+        const failures = new Set<string>();
         for (const scenario of scenarios) {
           setStatusMessage(`Creating rules for ${SCENARIOS.find((s) => s.id === scenario)?.name || scenario}...`);
           try {
@@ -612,14 +671,15 @@ function AppContent() {
               name: "create-rules-for-scenario",
               arguments: { scenario },
             });
-            const text = extractCallResult(toolResult);
-            if (text) {
-              const data = JSON.parse(text);
-              ruleTotal += data.created || 0;
-            }
-          } catch { /* some scenarios may not have rules */ }
+            const data = parseToolPayload(toolResult);
+            if (data && typeof data.created === "number") ruleTotal += data.created;
+          } catch (e) {
+            // Rules are optional, so the events are still generated; the reason is shown.
+            failures.add(errorText(e));
+          }
         }
         setRulesCreated(ruleTotal);
+        setRuleErrors([...failures]);
       }
 
       for (const scenario of scenarios) {
@@ -629,15 +689,17 @@ function AppContent() {
           name: "generate-scenario",
           arguments: { scenario, count },
         });
-        const text = extractCallResult(toolResult);
-        if (text) {
-          setResults((prev) => [...prev, JSON.parse(text)]);
+        // Parsed here, not in the state updater: an updater runs during render,
+        // where a throw (e.g. on an error result's plain text) blanks the view.
+        const data = parseToolPayload(toolResult);
+        if (isGenerateResult(data)) {
+          setResults((prev) => [...prev, data]);
         }
       }
       setPhase("done");
       loadExistingData(app);
     } catch (e) {
-      setErrorMsg(e instanceof Error ? e.message : String(e));
+      setErrorMsg(errorText(e));
       setPhase("error");
     }
     setCurrentScenario(null);
@@ -650,20 +712,21 @@ function AppContent() {
     setPhase("generating");
     setCurrentScenario("cleanup");
     setCleanupCount(null);
+    setErrorMsg(null);
+    setFailedAction("cleanup");
     try {
       const toolResult = await app.callServerTool({
         name: "cleanup-sample-data",
         arguments: {},
       });
-      const text = extractCallResult(toolResult);
-      if (text) {
-        const data = JSON.parse(text);
-        setCleanupCount(data.deleted ?? 0);
+      const data = parseToolPayload(toolResult);
+      if (data) {
+        setCleanupCount(typeof data.deleted === "number" ? data.deleted : 0);
       }
       setPhase("done");
       loadExistingData(app);
     } catch (e) {
-      setErrorMsg(e instanceof Error ? e.message : String(e));
+      setErrorMsg(errorText(e));
       setPhase("error");
     }
     setCurrentScenario(null);
@@ -684,6 +747,7 @@ function AppContent() {
     setErrorMsg(null);
     setCleanupCount(null);
     setRulesCreated(0);
+    setRuleErrors([]);
     setStatusMessage(null);
   };
 
@@ -707,6 +771,16 @@ function AppContent() {
             <h1 className="sample-header-title">Sample Data Generator</h1>
           </div>
         </div>
+        {/* Static on purpose: this view has no space switcher, but it must say
+            where it writes when that isn't the configured space. */}
+        {writesToOtherSpace && (
+          <div
+            className="sample-header-space"
+            title={`Sample data and rules are generated in, and cleaned up from, the Kibana space "${activeSpace}".`}
+          >
+            Kibana space: <strong>{spaceDisplayName(spaces, activeSpace)}</strong>
+          </div>
+        )}
       </header>
 
       {phase === "select" && (
@@ -718,6 +792,15 @@ function AppContent() {
                 <strong>{existingData.totalDocs.toLocaleString()}</strong> existing sample docs · {existingData.totalAlerts} alerts · {existingData.existingRules} rules from a previous generation
               </span>
               <button className="btn btn-sm btn-ghost" onClick={cleanup}>Cleanup</button>
+            </div>
+          )}
+
+          {existingDataError && (
+            <div className="existing-banner" role="status">
+              <span className="existing-banner-dot" />
+              <span className="existing-banner-text">
+                Couldn't check for existing sample data: {existingDataError}
+              </span>
             </div>
           )}
 
@@ -951,6 +1034,12 @@ function AppContent() {
                   </div>
                 </div>
 
+                {ruleErrors.map((msg) => (
+                  <div key={msg} className="error-message" role="alert">
+                    Detection rules could not be created: {msg}
+                  </div>
+                ))}
+
                 <div className="done-scenarios">
                   {results.map((r, i) => {
                     const s = SCENARIOS.find((sc) => sc.id === r.scenario);
@@ -1019,9 +1108,14 @@ function AppContent() {
         <div className="sample-body">
           <div className="error-panel">
             <div className="error-icon">⚠</div>
-            <div className="error-title">Generation Failed</div>
-            <div className="error-message">{errorMsg}</div>
-            {results.length > 0 && (
+            <div className="error-title">{failedAction === "cleanup" ? "Cleanup Failed" : "Generation Failed"}</div>
+            <div className="error-message" role="alert">{errorMsg}</div>
+            {failedAction === "generate" && ruleErrors.filter((msg) => msg !== errorMsg).map((msg) => (
+              <div key={msg} className="error-message" role="alert">
+                Detection rules could not be created: {msg}
+              </div>
+            ))}
+            {failedAction === "generate" && results.length > 0 && (
               <div className="error-partial">
                 Partial results: {totalIndexed} documents indexed from {results.length} scenario(s)
               </div>

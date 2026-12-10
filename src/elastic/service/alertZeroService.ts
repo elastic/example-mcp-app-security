@@ -24,7 +24,6 @@ import {
   type AlertZeroListResult,
   type AlertZeroProposalDetail,
   type AlertZeroServiceApi,
-  type AlertZeroSpaceOption,
   type AlertZeroStatus,
   type Conversation,
   type ConversationAttachment,
@@ -39,7 +38,6 @@ import { createStderrLogger, type Logger } from "../../shared/logger.js";
 import {
   ALERT_ZERO_ENABLED_SETTING as ALERT_ZERO_SETTING,
   MAX_INVESTIGATION_IDS_PER_CALL,
-  alertsIndexForSpace,
   type AlertZeroClient,
   type KibanaCapabilities,
   type KibanaSpace,
@@ -47,6 +45,7 @@ import {
 } from "../client/alertZeroClient.js";
 import type { AlertSearchHit } from "../client/casesClient.js";
 import { KibanaHttpError } from "../kibana-client/kibana-http-error.js";
+import { currentSpaceId, spaceIndices } from "../shared/space-context.js";
 
 const DEFAULT_SPACE = "default";
 const PAGE_SIZE = 100;
@@ -216,7 +215,7 @@ function tidyDetail(text: string): string {
 
 function alertsIndexUnreadable(spaceId: string): string {
   return (
-    `The API key can't read the alerts index for space "${spaceId}" (${alertsIndexForSpace(spaceId)}), ` +
+    `The API key can't read the alerts index for space "${spaceId}" (${spaceIndices.alerts(spaceId)}), ` +
     "so the alerts behind this investigation were not loaded. Grant it the read index privilege on that index."
   );
 }
@@ -353,6 +352,11 @@ function zeroCounts(): Record<AlertZeroCategory, number> {
  * pending-proposal queue across categories, proposal detail (revision chain,
  * siblings, targeted rule), the investigation behind a proposal, and
  * approve / dismiss with a read-back of the recorded decision.
+ *
+ * Every public method works in the Kibana space of the tool call in progress
+ * (`currentSpaceId()`), which is also the space the client's requests go to.
+ * It is read once on entry and passed down for messages, result fields,
+ * links and index names.
  */
 export class AlertZeroService implements AlertZeroServiceApi {
   readonly kibanaUrl: string;
@@ -371,10 +375,11 @@ export class AlertZeroService implements AlertZeroServiceApi {
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
-  async getStatus({ spaceId = DEFAULT_SPACE }: AlertZeroSpaceOption = {}): Promise<AlertZeroStatus> {
+  async getStatus(): Promise<AlertZeroStatus> {
+    const spaceId = currentSpaceId();
     const [capsResult, countResult] = await Promise.allSettled([
-      this.client.getCapabilities(spaceId),
-      this.client.getInvestigationsCount(spaceId),
+      this.client.getCapabilities(),
+      this.client.getInvestigationsCount(),
     ]);
     const caps = capsResult.status === "fulfilled" ? capsResult.value : undefined;
     const capsHttpStatus = capsResult.status === "rejected" ? statusOf(capsResult.reason) : undefined;
@@ -384,7 +389,7 @@ export class AlertZeroService implements AlertZeroServiceApi {
     } else if (fields.state === "disabled_in_space") {
       const [space, settingOn] = await Promise.all([
         this.lookupSpace(spaceId),
-        this.client.getAlertZeroSetting(spaceId).catch(() => undefined),
+        this.client.getAlertZeroSetting().catch(() => undefined),
       ]);
       fields = this.diagnoseGate(spaceId, fields, space, settingOn, caps !== undefined);
     }
@@ -455,7 +460,9 @@ export class AlertZeroService implements AlertZeroServiceApi {
         ...fields,
         state: "space_not_found",
         reason: `Space "${spaceId}" doesn't exist in this Kibana.`,
-        remediation: "Check the space id (Stack Management → Spaces), or omit spaceId to use the default space.",
+        remediation:
+          "Check the space id (Stack Management → Spaces), or omit space to use the server's configured space. " +
+          "If that is the space that doesn't exist, correct spaceId in the server's cluster configuration.",
       };
     }
     const unsupported = unsupportedSolution(space);
@@ -630,14 +637,14 @@ export class AlertZeroService implements AlertZeroServiceApi {
   }
 
   async listOpenProposals({
-    spaceId = DEFAULT_SPACE,
     scope = "all",
     category = "all",
-  }: AlertZeroSpaceOption & {
+  }: {
     readonly scope?: ProposalScope;
     readonly category?: AlertZeroCategoryFilter;
   } = {}): Promise<AlertZeroListResult> {
-    const status = await this.getStatus({ spaceId });
+    const spaceId = currentSpaceId();
+    const status = await this.getStatus();
     const base = { status, spaceId, kibanaUrl: this.kibanaUrl, scope, category };
     if (!status.available) {
       return {
@@ -650,8 +657,8 @@ export class AlertZeroService implements AlertZeroServiceApi {
     }
 
     const [pages, currentUser] = await Promise.all([
-      Promise.all(ALERT_ZERO_CATEGORIES.map((c) => this.fetchCategory(c, spaceId))),
-      this.fetchCurrentUser(spaceId),
+      Promise.all(ALERT_ZERO_CATEGORIES.map((c) => this.fetchCategory(c))),
+      this.fetchCurrentUser(),
     ]);
 
     // Kibana's category rows (and `total`) include proposals that are already
@@ -676,11 +683,8 @@ export class AlertZeroService implements AlertZeroServiceApi {
     });
 
     const [entityIdsByConversation, users] = await Promise.all([
-      this.fetchEntityIds(awaitingRows.map((r) => r.item), spaceId),
-      this.resolveUsers(
-        [...new Set(awaitingRows.flatMap((r) => normalizeAssignees(r.item.conversationAssignees)))],
-        spaceId
-      ),
+      this.fetchEntityIds(awaitingRows.map((r) => r.item)),
+      this.resolveUsers([...new Set(awaitingRows.flatMap((r) => normalizeAssignees(r.item.conversationAssignees)))]),
     ]);
     const rows = awaitingRows.map(({ item, category: cat }) => {
       const entityIds = item.entityIds ?? entityIdsByConversation.get(item.conversationId);
@@ -734,14 +738,13 @@ export class AlertZeroService implements AlertZeroServiceApi {
   }
 
   private async fetchCategory(
-    category: AlertZeroCategory,
-    spaceId: string
+    category: AlertZeroCategory
   ): Promise<{ rows: ProposalItem[]; total: number; truncated: boolean }> {
     const rows: ProposalItem[] = [];
     let from = 0;
     let total = 0;
     do {
-      const page = await this.client.getProposalsByCategory(category, { size: PAGE_SIZE, from }, spaceId);
+      const page = await this.client.getProposalsByCategory(category, { size: PAGE_SIZE, from });
       total = page.total;
       rows.push(...page.proposals);
       if (page.proposals.length === 0) break;
@@ -757,7 +760,7 @@ export class AlertZeroService implements AlertZeroServiceApi {
    * {@link MAX_ENTITY_BACKFILL_CONVERSATIONS}; a failed lookup (e.g. a key
    * without Agentic Investigations read) leaves its conversations out.
    */
-  private async fetchEntityIds(items: readonly ProposalItem[], spaceId: string): Promise<Map<string, string[]>> {
+  private async fetchEntityIds(items: readonly ProposalItem[]): Promise<Map<string, string[]>> {
     const entityIds = new Map<string, string[]>();
     const conversationIds = [
       ...new Set(
@@ -773,7 +776,7 @@ export class AlertZeroService implements AlertZeroServiceApi {
     for (let i = 0; i < conversationIds.length; i += MAX_INVESTIGATION_IDS_PER_CALL) {
       chunks.push(conversationIds.slice(i, i + MAX_INVESTIGATION_IDS_PER_CALL));
     }
-    const settled = await Promise.allSettled(chunks.map((chunk) => this.client.listInvestigations(chunk, spaceId)));
+    const settled = await Promise.allSettled(chunks.map((chunk) => this.client.listInvestigations(chunk)));
     for (const result of settled) {
       if (result.status === "rejected" || !Array.isArray(result.value?.results)) continue;
       for (const investigation of result.value.results) {
@@ -794,9 +797,9 @@ export class AlertZeroService implements AlertZeroServiceApi {
     return entityIds;
   }
 
-  private async fetchCurrentUser(spaceId: string): Promise<ResolvedUser | undefined> {
+  private async fetchCurrentUser(): Promise<ResolvedUser | undefined> {
     try {
-      const profile = await this.client.getCurrentUserProfile(spaceId);
+      const profile = await this.client.getCurrentUserProfile();
       return profile?.uid ? toResolvedUser(profile) : undefined;
     } catch (e) {
       this.logger.warn(`Alert Zero: couldn't load the current user profile: ${readableError(e)}`);
@@ -804,11 +807,11 @@ export class AlertZeroService implements AlertZeroServiceApi {
     }
   }
 
-  private async resolveUsers(uids: readonly string[], spaceId: string): Promise<Map<string, ResolvedUser>> {
+  private async resolveUsers(uids: readonly string[]): Promise<Map<string, ResolvedUser>> {
     const users = new Map<string, ResolvedUser>();
     if (uids.length === 0) return users;
     try {
-      const profiles = await this.client.bulkGetUserProfiles(uids, spaceId);
+      const profiles = await this.client.bulkGetUserProfiles(uids);
       for (const profile of profiles ?? []) {
         if (profile?.uid) users.set(profile.uid, toResolvedUser(profile));
       }
@@ -818,26 +821,21 @@ export class AlertZeroService implements AlertZeroServiceApi {
     return users;
   }
 
-  getProposal({
-    proposalId,
-    spaceId = DEFAULT_SPACE,
-  }: AlertZeroSpaceOption & { readonly proposalId: string }): Promise<ProposalWithMetadata> {
-    return this.client.getProposal(proposalId, spaceId);
+  getProposal({ proposalId }: { readonly proposalId: string }): Promise<ProposalWithMetadata> {
+    return this.client.getProposal(proposalId);
   }
 
-  async getProposalDetail({
-    proposalId,
-    spaceId = DEFAULT_SPACE,
-  }: AlertZeroSpaceOption & { readonly proposalId: string }): Promise<AlertZeroProposalDetail> {
-    const proposal = await this.client.getProposal(proposalId, spaceId);
+  async getProposalDetail({ proposalId }: { readonly proposalId: string }): Promise<AlertZeroProposalDetail> {
+    const spaceId = currentSpaceId();
+    const proposal = await this.client.getProposal(proposalId);
     const [related, conversation, caps, ruleContext] = await Promise.all([
-      this.fetchConversationProposals(proposal.conversationId, spaceId),
-      this.client.getConversation(proposal.conversationId, spaceId).catch((e: unknown) => {
+      this.fetchConversationProposals(proposal.conversationId),
+      this.client.getConversation(proposal.conversationId).catch((e: unknown) => {
         this.logger.warn(`Alert Zero: couldn't load conversation ${proposal.conversationId}: ${readableError(e)}`);
         return undefined;
       }),
-      this.client.getCapabilities(spaceId).catch(() => undefined),
-      this.fetchRuleContext(proposal, spaceId),
+      this.client.getCapabilities().catch(() => undefined),
+      this.fetchRuleContext(proposal),
     ]);
 
     const merged: AlertZeroProposalDetail["proposal"] = conversation
@@ -878,16 +876,13 @@ export class AlertZeroService implements AlertZeroServiceApi {
     };
   }
 
-  private async fetchConversationProposals(
-    conversationId: string,
-    spaceId: string
-  ): Promise<ProposalWithMetadata[]> {
+  private async fetchConversationProposals(conversationId: string): Promise<ProposalWithMetadata[]> {
     const rows: ProposalWithMetadata[] = [];
     try {
       let from = 0;
       let total = 0;
       do {
-        const page = await this.client.listProposalsByConversation(conversationId, { size: PAGE_SIZE, from }, spaceId);
+        const page = await this.client.listProposalsByConversation(conversationId, { size: PAGE_SIZE, from });
         total = page.total;
         rows.push(...page.proposals);
         if (page.proposals.length === 0) break;
@@ -899,10 +894,7 @@ export class AlertZeroService implements AlertZeroServiceApi {
     return rows.slice(0, MAX_CONVERSATION_PROPOSALS);
   }
 
-  private async fetchRuleContext(
-    proposal: ProposalWithMetadata,
-    spaceId: string
-  ): Promise<AlertZeroProposalDetail["ruleContext"]> {
+  private async fetchRuleContext(proposal: ProposalWithMetadata): Promise<AlertZeroProposalDetail["ruleContext"]> {
     const input = proposal.actionInput ?? {};
     let ruleRef: unknown;
     let bySignatureId = false;
@@ -927,8 +919,8 @@ export class AlertZeroService implements AlertZeroServiceApi {
     }
     try {
       const current = bySignatureId
-        ? await this.client.getRuleByRuleId(ruleRef, spaceId)
-        : await this.client.getRuleById(ruleRef, spaceId);
+        ? await this.client.getRuleByRuleId(ruleRef)
+        : await this.client.getRuleById(ruleRef);
       return { current };
     } catch (e) {
       if (bySignatureId && statusOf(e) === 404) return { error: "Not installed yet" };
@@ -936,14 +928,12 @@ export class AlertZeroService implements AlertZeroServiceApi {
     }
   }
 
-  async getInvestigation({
-    conversationId,
-    spaceId = DEFAULT_SPACE,
-  }: AlertZeroSpaceOption & { readonly conversationId: string }): Promise<AlertZeroInvestigation> {
+  async getInvestigation({ conversationId }: { readonly conversationId: string }): Promise<AlertZeroInvestigation> {
+    const spaceId = currentSpaceId();
     const [raw, allAttachments] = await Promise.all([
-      this.client.getConversation(conversationId, spaceId),
+      this.client.getConversation(conversationId),
       this.client
-        .getConversationAttachments(conversationId, spaceId)
+        .getConversationAttachments(conversationId)
         .then((r) => (Array.isArray(r?.results) ? r.results : undefined))
         .catch((e: unknown) => {
           this.logger.warn(`Alert Zero: couldn't list attachments for conversation ${conversationId}: ${readableError(e)}`);
@@ -959,7 +949,7 @@ export class AlertZeroService implements AlertZeroServiceApi {
 
     const assigneeUids = normalizeAssignees(conversation.metadata?.assignees);
     const [users, enriched] = await Promise.all([
-      this.resolveUsers(assigneeUids, spaceId),
+      this.resolveUsers(assigneeUids),
       this.enrichAlerts(conversation.attachments, spaceId),
     ]);
 
@@ -988,12 +978,14 @@ export class AlertZeroService implements AlertZeroServiceApi {
    * spent) and `attachmentAlertTotals` (every alert its tags match). One whose
    * search failed gets an entry in neither.
    *
-   * The searches answer "no hits", not an error, for an index the API key may
-   * not read. So when no lookup failed but a listed alert wasn't found or a
-   * tag matched nothing, the key's privilege on the space's alerts index is
-   * checked once: without it, that is reported in `error` and the tag
-   * attachments that matched nothing lose their entries (as they do when a
-   * lookup was refused outright).
+   * For an index the API key may not read, a search is either refused (a 403,
+   * which is a failed lookup like any other) or, because the searches ignore
+   * unavailable indices, answered with "no hits". So when no lookup failed but
+   * a listed alert wasn't found or a tag matched nothing, the key's privilege
+   * on the space's alerts index is checked once: without it, that is reported
+   * in `error`, in the same words as a refusal, and the tag attachments that
+   * matched nothing lose their entries (as they do when a lookup was refused
+   * outright).
    */
   private async enrichAlerts(
     attachments: readonly ConversationAttachment[],
@@ -1096,16 +1088,16 @@ export class AlertZeroService implements AlertZeroServiceApi {
   /** True only on a definite answer; a check that fails or answers something else settles nothing. */
   private async cannotReadAlertsIndex(spaceId: string): Promise<boolean> {
     try {
-      const canRead = await this.client.canReadAlertsIndex(spaceId);
+      const canRead = await this.client.canReadAlertsIndex();
       if (canRead === undefined) {
         this.logger.warn(
-          `Alert Zero: Elasticsearch didn't say whether the API key can read ${alertsIndexForSpace(spaceId)}`
+          `Alert Zero: Elasticsearch didn't say whether the API key can read ${spaceIndices.alerts(spaceId)}`
         );
       }
       return canRead === false;
     } catch (e) {
       this.logger.warn(
-        `Alert Zero: couldn't check the API key's privileges on ${alertsIndexForSpace(spaceId)}: ${readableError(e)}`
+        `Alert Zero: couldn't check the API key's privileges on ${spaceIndices.alerts(spaceId)}: ${readableError(e)}`
       );
       return false;
     }
@@ -1163,8 +1155,7 @@ export class AlertZeroService implements AlertZeroServiceApi {
     proposalId,
     actionInput,
     rationale,
-    spaceId = DEFAULT_SPACE,
-  }: AlertZeroSpaceOption & {
+  }: {
     readonly proposalId: string;
     readonly actionInput?: Record<string, unknown>;
     readonly rationale?: string;
@@ -1178,29 +1169,26 @@ export class AlertZeroService implements AlertZeroServiceApi {
         (
           await this.readProposal(
             proposalId,
-            spaceId,
             DECISION_PRE_READ_TIMEOUT_MS,
             `Kibana didn't answer within ${DECISION_PRE_READ_TIMEOUT_MS / 1000} s when reading the proposal, ` +
               "so the approval was not sent."
           )
         ).actionInput;
-      response = await this.client.approveProposal(
-        proposalId,
-        { ...(input !== undefined ? { actionInput: input } : {}), ...(rationale ? { rationale } : {}) },
-        spaceId
-      );
+      response = await this.client.approveProposal(proposalId, {
+        ...(input !== undefined ? { actionInput: input } : {}),
+        ...(rationale ? { rationale } : {}),
+      });
     } catch (e) {
       return this.decisionError(e);
     }
-    return this.confirmDecision(proposalId, spaceId, response, startedAt);
+    return this.confirmDecision(proposalId, response, startedAt);
   }
 
   async dismissProposal({
     proposalId,
     dismissReason,
     rationale,
-    spaceId = DEFAULT_SPACE,
-  }: AlertZeroSpaceOption & {
+  }: {
     readonly proposalId: string;
     readonly dismissReason: DismissReason;
     readonly rationale?: string;
@@ -1222,28 +1210,22 @@ export class AlertZeroService implements AlertZeroServiceApi {
     const startedAt = Date.now();
     let response: ProposalWithMetadata | undefined;
     try {
-      response = await this.client.dismissProposal(
-        proposalId,
-        { dismissReason, ...(rationale ? { rationale } : {}) },
-        spaceId
-      );
+      response = await this.client.dismissProposal(proposalId, {
+        dismissReason,
+        ...(rationale ? { rationale } : {}),
+      });
     } catch (e) {
       return this.decisionError(e);
     }
-    return this.confirmDecision(proposalId, spaceId, response, startedAt);
+    return this.confirmDecision(proposalId, response, startedAt);
   }
 
   /**
    * Reads a proposal on the decide path, where time is bounded: the request is
    * given `timeoutMs`, and isn't waited on any longer even if it ignores that.
    */
-  private readProposal(
-    proposalId: string,
-    spaceId: string,
-    timeoutMs: number,
-    timeoutMessage: string
-  ): Promise<ProposalWithMetadata> {
-    return withTimeout(this.client.getProposal(proposalId, spaceId, { timeoutMs }), timeoutMs, timeoutMessage);
+  private readProposal(proposalId: string, timeoutMs: number, timeoutMessage: string): Promise<ProposalWithMetadata> {
+    return withTimeout(this.client.getProposal(proposalId, { timeoutMs }), timeoutMs, timeoutMessage);
   }
 
   /** Kibana's refusal (e.g. a 409 for a proposal past its deadline or already being decided), with its message. */
@@ -1269,7 +1251,6 @@ export class AlertZeroService implements AlertZeroServiceApi {
    */
   private async confirmDecision(
     proposalId: string,
-    spaceId: string,
     response: ProposalWithMetadata | undefined,
     startedAt: number
   ): Promise<AlertZeroDecisionResult> {
@@ -1290,7 +1271,6 @@ export class AlertZeroService implements AlertZeroServiceApi {
       try {
         last = await this.readProposal(
           proposalId,
-          spaceId,
           timeoutMs,
           `Kibana didn't answer within ${timeoutMs} ms when reading the proposal back.`
         );

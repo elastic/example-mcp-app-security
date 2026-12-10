@@ -67,11 +67,11 @@ function makeContext(app: FakeApp, bootstrapState: McpAppBootstrapState = { stat
 
 function renderAppContent(ctx: McpAppContextValue) {
   return render(
-    <ToastProvider>
-      <McpAppContext.Provider value={ctx}>
+    <McpAppContext.Provider value={ctx}>
+      <ToastProvider>
         <AppContent bootstrapGraceMs={0} />
-      </McpAppContext.Provider>
-    </ToastProvider>,
+      </ToastProvider>
+    </McpAppContext.Provider>,
   );
 }
 
@@ -156,7 +156,6 @@ describe("Alert Zero AppContent — bootstrap", () => {
   it("hydrates from the bootstrap payload without self-loading and groups by category", async () => {
     const app = makeApp(() => toolResult(listResult()));
     const payload = listResult({
-      spaceId: "default",
       proposals: [
         card({ id: "p1", category: "respond", investigationTitle: "Ransomware on host-7" }),
         card({ id: "p2", category: "configure", conversationId: "conv-2" }),
@@ -168,6 +167,7 @@ describe("Alert Zero AppContent — bootstrap", () => {
     const { container, getByText, queryByText, getByRole } = renderAppContent(ctx);
 
     expect(getByText("3 actions need you")).toBeTruthy();
+    // The shared header shows the Kibana space; the view adds no label of its own.
     expect(queryByText(/^Space:/)).toBeNull();
     expect(sectionLabels(container)).toEqual(["Respond, 1 proposal", "Configure, 1 proposal", "Other, 1 proposal"]);
 
@@ -257,13 +257,13 @@ describe("Alert Zero AppContent — shared clock", () => {
 describe("Alert Zero AppContent — unavailable state", () => {
   it("explains a space-level disable and wires Check again + Advanced Settings", async () => {
     const app = makeApp(() => toolResult(unavailable("disabled_in_space")));
-    const { findByText, getByText, getByRole, queryByRole } = renderAppContent(makeContext(app));
+    const { findByText, getByText, getByRole, queryByRole, queryByText } = renderAppContent(makeContext(app));
 
     expect(await findByText("Alert Zero is off in this space")).toBeTruthy();
     expect(getByText("Alert Zero is turned off in space soc.")).toBeTruthy();
     expect(getByText("Enable securitySolution:enableAlertZero in Advanced Settings.")).toBeTruthy();
     expect(getByText("soc")).toBeTruthy();
-    expect(getByText("Space: soc")).toBeTruthy();
+    expect(queryByText(/^Space:/)).toBeNull();
     expect(queryByRole("group", { name: "Assignment" })).toBeNull();
 
     fireEvent.click(getByRole("button", { name: "Open Advanced Settings" }));
@@ -273,7 +273,7 @@ describe("Alert Zero AppContent — unavailable state", () => {
 
     fireEvent.click(getByRole("button", { name: "Check again" }));
     await waitFor(() => expect(listCalls(app)).toHaveLength(2));
-    expect(listCalls(app)[1]).toEqual({ scope: "all", category: "all", spaceId: "soc" });
+    expect(listCalls(app)[1]).toEqual({ scope: "all", category: "all", space: "soc" });
   });
 
   it.each(Object.entries(UNAVAILABLE_TITLE).filter(([state]) => state !== "enabled"))(
@@ -298,7 +298,7 @@ describe("Alert Zero AppContent — unavailable state", () => {
 });
 
 describe("Alert Zero AppContent — filters", () => {
-  it("self-loads when there is no bootstrap, then sends scope/category/spaceId on each pill change", async () => {
+  it("self-loads when there is no bootstrap, then sends scope/category and the queue's space on each pill change", async () => {
     const app = makeApp((args) =>
       toolResult(
         listResult({
@@ -310,12 +310,14 @@ describe("Alert Zero AppContent — filters", () => {
     const { getByRole, findByText } = renderAppContent(makeContext(app));
 
     await findByText("2 actions need you");
-    expect(listCalls(app)).toEqual([{ scope: "all", category: "all", spaceId: undefined }]);
+    // No queue on screen yet: `space` is left for the provider to add.
+    expect(listCalls(app)).toEqual([{ scope: "all", category: "all" }]);
+    expect(listCalls(app)[0]).not.toHaveProperty("space");
 
     const assignment = getByRole("group", { name: "Assignment" });
     fireEvent.click(within(assignment).getByRole("button", { name: "Assigned to me" }));
     await waitFor(() => expect(listCalls(app)).toHaveLength(2));
-    expect(listCalls(app)[1]).toEqual({ scope: "mine", category: "all", spaceId: "soc" });
+    expect(listCalls(app)[1]).toEqual({ scope: "mine", category: "all", space: "soc" });
     await waitFor(() =>
       expect(within(assignment).getByRole("button", { name: "Assigned to me" }).getAttribute("aria-pressed")).toBe("true"),
     );
@@ -323,7 +325,8 @@ describe("Alert Zero AppContent — filters", () => {
     const categories = getByRole("group", { name: "Category" });
     fireEvent.click(within(categories).getByRole("button", { name: /Respond/ }));
     await waitFor(() => expect(listCalls(app)).toHaveLength(3));
-    expect(listCalls(app)[2]).toEqual({ scope: "mine", category: "respond", spaceId: "soc" });
+    expect(listCalls(app)[2]).toEqual({ scope: "mine", category: "respond", space: "soc" });
+    for (const args of listCalls(app)) expect(args).not.toHaveProperty("spaceId");
   });
 
   it("toasts on failure and restores the last successful filter", async () => {

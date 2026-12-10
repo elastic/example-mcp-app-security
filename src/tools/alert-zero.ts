@@ -41,16 +41,6 @@ const ROUND_RESPONSE_MAX = 3000;
 const TOOL_PARAMS_MAX = 500;
 const OTHER_EVENT_DATA_MAX = 500;
 
-/** The space id becomes a URL path segment (`/s/<space>`), so only Kibana's own space id alphabet is accepted. */
-const spaceIdSchema = z
-  .string()
-  .regex(
-    /^[a-z0-9_-]+$/,
-    "spaceId must be a Kibana space id: lowercase letters, digits, underscores and hyphens only (the id from the space's URL, /s/<id>, not its display name)",
-  )
-  .optional()
-  .describe("Kibana space id; defaults to the default space");
-
 const scopeSchema = z
   .enum(PROPOSAL_SCOPES)
   .optional()
@@ -304,6 +294,11 @@ function jsonText(value: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(value) }] };
 }
 
+/**
+ * Register through the space-scoped server (`createSpaceScopedServer`): it
+ * gives every tool here its optional `space` argument and runs the handler in
+ * that space, which is where the service and the Kibana client read it from.
+ */
 export function registerAlertZeroTools(server: McpServer, deps: AlertZeroToolDeps) {
   const { alertZeroService, analytics } = deps;
 
@@ -318,13 +313,12 @@ export function registerAlertZeroTools(server: McpServer, deps: AlertZeroToolDep
       inputSchema: {
         scope: scopeSchema,
         category: categorySchema,
-        spaceId: spaceIdSchema,
       },
       annotations: { readOnlyHint: true },
       _meta: { ui: { resourceUri: RESOURCE_URI } },
     },
-    async ({ scope, category, spaceId }) => {
-      const result = await alertZeroService.listOpenProposals({ scope, category, spaceId });
+    async ({ scope, category }) => {
+      const result = await alertZeroService.listOpenProposals({ scope, category });
       return {
         content: [{
           type: "text" as const,
@@ -344,19 +338,17 @@ export function registerAlertZeroTools(server: McpServer, deps: AlertZeroToolDep
         "Get everything about one Alert Zero proposal: the full record (comment, action input, action metadata), its revision history, other proposals on the same investigation, current rule state for rule actions, and a digest of the investigation's agent activity, attachments and alerts (those attached by id and those linked to the investigation by alert tag; alertsTruncated marks a partial list, alertsError says when alerts could not be loaded, which is not the same as there being none). Use when the user asks why Alert Zero proposed something or what a specific proposal would do, or before advising whether to approve or decline it. This tool cannot approve or decline; only the user can, from the review-alert-zero-proposals view.",
       inputSchema: {
         proposalId: z.string().describe("Proposal id"),
-        spaceId: spaceIdSchema,
       },
       annotations: { readOnlyHint: true },
       _meta: { ui: {} },
     },
-    async ({ proposalId, spaceId }) => {
-      const detail = await alertZeroService.getProposalDetail({ proposalId, spaceId });
+    async ({ proposalId }) => {
+      const detail = await alertZeroService.getProposalDetail({ proposalId });
       let investigation: AlertZeroInvestigation | undefined;
       let investigationError: string | undefined;
       try {
         investigation = await alertZeroService.getInvestigation({
           conversationId: detail.proposal.conversationId,
-          spaceId,
         });
       } catch (e) {
         investigationError = e instanceof Error ? e.message : String(e);
@@ -374,11 +366,11 @@ export function registerAlertZeroTools(server: McpServer, deps: AlertZeroToolDep
       title: "Check Alert Zero Status",
       description:
         "Check whether Alert Zero is enabled and usable in a Kibana space and, if not, exactly why (plugin disabled, space not found, space uses an unsupported solution view, disabled in the space, license or serverless tier, missing privileges, dependencies unavailable, API key rejected, Kibana unreachable or its URL wrong) and how to fix it. Use when the user asks if Alert Zero is enabled or available, or before other Alert Zero tools if unsure.",
-      inputSchema: { spaceId: spaceIdSchema },
+      inputSchema: {},
       annotations: { readOnlyHint: true },
       _meta: { ui: {} },
     },
-    async ({ spaceId }) => jsonText(await alertZeroService.getStatus({ spaceId }))
+    async () => jsonText(await alertZeroService.getStatus())
   );
 
   registerTrackedAppTool(
@@ -391,13 +383,12 @@ export function registerAlertZeroTools(server: McpServer, deps: AlertZeroToolDep
       inputSchema: {
         scope: scopeSchema,
         category: categorySchema,
-        spaceId: spaceIdSchema,
       },
       annotations: { readOnlyHint: true },
       _meta: { ui: { visibility: ["app"] } },
     },
-    async ({ scope, category, spaceId }) =>
-      jsonText(await alertZeroService.listOpenProposals({ scope, category, spaceId }))
+    async ({ scope, category }) =>
+      jsonText(await alertZeroService.listOpenProposals({ scope, category }))
   );
 
   registerTrackedAppTool(
@@ -409,13 +400,12 @@ export function registerAlertZeroTools(server: McpServer, deps: AlertZeroToolDep
       description: "Fetch a proposal with its revision chain, siblings, and rule context",
       inputSchema: {
         proposalId: z.string(),
-        spaceId: spaceIdSchema,
       },
       annotations: { readOnlyHint: true },
       _meta: { ui: { visibility: ["app"] } },
     },
-    async ({ proposalId, spaceId }) =>
-      jsonText(await alertZeroService.getProposalDetail({ proposalId, spaceId }))
+    async ({ proposalId }) =>
+      jsonText(await alertZeroService.getProposalDetail({ proposalId }))
   );
 
   registerTrackedAppTool(
@@ -427,13 +417,12 @@ export function registerAlertZeroTools(server: McpServer, deps: AlertZeroToolDep
       description: "Fetch an Alert Zero investigation conversation with attachments and enriched alerts",
       inputSchema: {
         conversationId: z.string(),
-        spaceId: spaceIdSchema,
       },
       annotations: { readOnlyHint: true },
       _meta: { ui: { visibility: ["app"] } },
     },
-    async ({ conversationId, spaceId }) =>
-      jsonText(await alertZeroService.getInvestigation({ conversationId, spaceId }))
+    async ({ conversationId }) =>
+      jsonText(await alertZeroService.getInvestigation({ conversationId }))
   );
 
   registerTrackedAppTool(
@@ -448,13 +437,12 @@ export function registerAlertZeroTools(server: McpServer, deps: AlertZeroToolDep
         proposalId: z.string(),
         actionInput: z.record(z.string(), z.unknown()).optional(),
         rationale: rationaleSchema,
-        spaceId: spaceIdSchema,
       },
       annotations: { destructiveHint: true },
       _meta: { ui: { visibility: ["app"] } },
     },
-    async ({ proposalId, actionInput, rationale, spaceId }) =>
-      jsonText(await alertZeroService.approveProposal({ proposalId, actionInput, rationale, spaceId }))
+    async ({ proposalId, actionInput, rationale }) =>
+      jsonText(await alertZeroService.approveProposal({ proposalId, actionInput, rationale }))
   );
 
   registerTrackedAppTool(
@@ -468,13 +456,12 @@ export function registerAlertZeroTools(server: McpServer, deps: AlertZeroToolDep
         proposalId: z.string(),
         dismissReason: z.enum(DISMISS_REASONS),
         rationale: rationaleSchema,
-        spaceId: spaceIdSchema,
       },
       annotations: { destructiveHint: true },
       _meta: { ui: { visibility: ["app"] } },
     },
-    async ({ proposalId, dismissReason, rationale, spaceId }) =>
-      jsonText(await alertZeroService.dismissProposal({ proposalId, dismissReason, rationale, spaceId }))
+    async ({ proposalId, dismissReason, rationale }) =>
+      jsonText(await alertZeroService.dismissProposal({ proposalId, dismissReason, rationale }))
   );
 
   const viewPath = resolveViewPath("alert-zero");

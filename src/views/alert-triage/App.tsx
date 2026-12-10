@@ -21,6 +21,7 @@ import {
   GroupCard,
   ListSubheader,
   LoadingState,
+  OtherSpacesHint,
   QueryPill,
   SearchInput,
   SeverityDonut,
@@ -75,13 +76,32 @@ const DEFAULT_LIMIT_NUM = Number.parseInt(DEFAULT_LIMIT, 10);
 const isLimitKey = (v: string): v is LimitKey =>
   LIMIT_OPTIONS.some((o) => o.value === v);
 
+/**
+ * The server's message when a tool call came back as an MCP error result
+ * (`isError: true`, plain text content), else null. `callServerTool` resolves
+ * on an error result, so a write has to be checked before it is shown as done.
+ */
+function toolErrorMessage(result: unknown): string | null {
+  if (!result || typeof result !== "object" || !(result as { isError?: unknown }).isError) return null;
+  return extractCallResult(result) || "The server returned an error without a message.";
+}
+
+/** `<what>: <why>` for a call that was rejected, or `<what>.` when the rejection says nothing. */
+function rejectionText(what: string, e: unknown): string {
+  const why = e instanceof Error ? e.message.trim() : typeof e === "string" ? e.trim() : "";
+  return why ? `${what}: ${why}` : `${what}.`;
+}
+
 export function App() {
   return (
-    <ToastProvider>
-      <McpAppProvider name="alert-triage" version="1.0.0">
+    // `ToastProvider` sits inside `McpAppProvider` so that the remount on a Kibana
+    // space change drops pending toasts: their actions (e.g. Undo) belong to the
+    // space they were shown in, and would otherwise run in the new one.
+    <McpAppProvider name="alert-triage" version="1.0.0">
+      <ToastProvider>
         <AppContent />
-      </McpAppProvider>
-    </ToastProvider>
+      </ToastProvider>
+    </McpAppProvider>
   );
 }
 
@@ -326,7 +346,13 @@ export function AppContent() {
     const wasSelected = selectedAlert?._id === alertId;
 
     try {
-      await app.callServerTool({ name: "acknowledge-alert", arguments: { alertId } });
+      const result = await app.callServerTool({ name: "acknowledge-alert", arguments: { alertId } });
+      // Nothing was acknowledged (e.g. the alert is not in this space): the alert stays listed.
+      const failure = toolErrorMessage(result);
+      if (failure) {
+        toast.show({ message: failure, tone: "danger" });
+        return;
+      }
       setSummary((prev) => prev ? { ...prev, total: prev.total - 1, alerts: prev.alerts.filter((a) => a._id !== alertId) } : prev);
       if (wasSelected) setSelectedAlert(null);
 
@@ -338,7 +364,13 @@ export function AppContent() {
           const liveApp = getApp();
           if (!liveApp) return;
           try {
-            await liveApp.callServerTool({ name: "unacknowledge-alert", arguments: { alertId } });
+            const undone = await liveApp.callServerTool({ name: "unacknowledge-alert", arguments: { alertId } });
+            // Nothing was reopened, so the alert is not put back in the list.
+            const undoFailure = toolErrorMessage(undone);
+            if (undoFailure) {
+              toast.show({ message: undoFailure, tone: "danger" });
+              return;
+            }
             setSummary((prev) => {
               if (!prev) return prev;
               const next = [...prev.alerts];
@@ -350,13 +382,13 @@ export function AppContent() {
             toast.show({ message: "Alert restored", tone: "info", durationMs: 4000 });
           } catch (err) {
             console.error("Failed to undo acknowledge:", err);
-            toast.show({ message: "Couldn't undo — see console.", tone: "danger" });
+            toast.show({ message: rejectionText("Couldn't undo", err), tone: "danger" });
           }
         },
       });
     } catch (e) {
       console.error("Failed to acknowledge alert:", e);
-      toast.show({ message: "Couldn't acknowledge alert.", tone: "danger" });
+      toast.show({ message: rejectionText("Couldn't acknowledge alert", e), tone: "danger" });
     }
   }, [getApp, selectedAlert, summary, toast]);
 
@@ -603,7 +635,10 @@ export function AppContent() {
         ) : bootstrap.status === "error" && !summary ? (
           <EmptyState>{bootstrap.reason}</EmptyState>
         ) : !summary || summary.alerts.length === 0 ? (
-          <EmptyState>{activeQuery ? `No alerts matching "${activeQuery}"` : "No open alerts"}</EmptyState>
+          <EmptyState>
+            <div>{activeQuery ? `No alerts matching "${activeQuery}"` : "No open alerts"}</div>
+            {!activeQuery && <OtherSpacesHint kind="alerts" />}
+          </EmptyState>
         ) : groupedAlerts ? (
           groupedAlerts.length === 0 ? (
             <EmptyState>No alerts have a {GROUP_LABEL[groupBy].toLowerCase()} to group by.</EmptyState>

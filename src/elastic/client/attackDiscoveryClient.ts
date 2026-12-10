@@ -9,6 +9,7 @@ import type { EsqlResult } from "../../shared/types.js";
 import type { EsClient } from "../es-client/index.js";
 import type { KibanaClient } from "../kibana-client/index.js";
 import { pathSegment } from "../shared/path-segment.js";
+import { MISSING_INDEX_IS_EMPTY } from "../shared/space-context.js";
 
 const KIBANA_API_VERSION = "2023-10-31";
 
@@ -134,6 +135,28 @@ export class AttackDiscoveryClient {
       body
     );
     return data;
+  }
+
+  /**
+   * POST `/{indices}/_search` on `esClient` for the `_id`s among `ids` that
+   * exist. An index Kibana hasn't created yet reads as holding none.
+   */
+  async findExistingIds(
+    indices: readonly string[],
+    ids: readonly string[]
+  ): Promise<string[]> {
+    const { data } = await this.options.esClient.post<{
+      hits: { hits: { _id: string }[] };
+    }>(
+      `/${indices.map(pathSegment).join(",")}/_search`,
+      {
+        size: Math.min(ids.length, 10_000),
+        _source: false,
+        query: { ids: { values: ids } },
+      },
+      MISSING_INDEX_IS_EMPTY
+    );
+    return data.hits.hits.map((hit) => hit._id);
   }
 
   /** POST `/api/attack_discovery/_generate` on `kibanaClient`. */

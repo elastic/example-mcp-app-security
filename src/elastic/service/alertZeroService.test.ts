@@ -8,6 +8,7 @@
 import { afterEach, beforeEach, describe, it, expect, vi, type MockedObject } from "vitest";
 import { AlertZeroService } from "./alertZeroService.js";
 import { KibanaHttpError } from "../kibana-client/index.js";
+import { runInSpace } from "../shared/space-context.js";
 import { createMockAlertZeroClient } from "../../test/helpers/mockServiceClients.js";
 import type { AlertZeroClient } from "../client/alertZeroClient.js";
 import {
@@ -149,8 +150,8 @@ describe("AlertZeroService", () => {
 
       const status = await service.getStatus();
 
-      expect(client.getCapabilities).toHaveBeenCalledWith("default");
-      expect(client.getInvestigationsCount).toHaveBeenCalledWith("default");
+      expect(client.getCapabilities).toHaveBeenCalledWith();
+      expect(client.getInvestigationsCount).toHaveBeenCalledWith();
       expect(status).toEqual({
         state: "enabled",
         available: true,
@@ -263,20 +264,20 @@ describe("AlertZeroService", () => {
 
       it("is disabled_in_space when the setting is off in a Security space", async () => {
         const { client, service } = gate404();
-        client.getSpace.mockResolvedValue({ id: "sumo-demo", solution: "security" });
+        client.getSpace.mockResolvedValue({ id: "finance-emea", solution: "security" });
         client.getAlertZeroSetting.mockResolvedValue(false);
 
-        const status = await service.getStatus({ spaceId: "sumo-demo" });
+        const status = await runInSpace("finance-emea", () => service.getStatus());
 
-        expect(client.getInvestigationsCount).toHaveBeenCalledWith("sumo-demo");
-        expect(client.getSpace).toHaveBeenCalledWith("sumo-demo");
-        expect(client.getAlertZeroSetting).toHaveBeenCalledWith("sumo-demo");
+        expect(client.getInvestigationsCount).toHaveBeenCalledWith();
+        expect(client.getSpace).toHaveBeenCalledWith("finance-emea");
+        expect(client.getAlertZeroSetting).toHaveBeenCalledWith();
         expect(status).toMatchObject({
           state: "disabled_in_space",
           available: false,
-          spaceId: "sumo-demo",
-          reason: 'Alert Zero is turned off in space "sumo-demo".',
-          remediation: DISABLED_REMEDIATION("sumo-demo"),
+          spaceId: "finance-emea",
+          reason: 'Alert Zero is turned off in space "finance-emea".',
+          remediation: DISABLED_REMEDIATION("finance-emea"),
           httpStatus: 404,
         });
       });
@@ -287,7 +288,7 @@ describe("AlertZeroService", () => {
         const status = await service.getStatus();
 
         expect(client.getSpace).toHaveBeenCalledWith("default");
-        expect(client.getAlertZeroSetting).toHaveBeenCalledWith("default");
+        expect(client.getAlertZeroSetting).toHaveBeenCalledWith();
         expect(status.state).toBe("disabled_in_space");
         expect(status.remediation).toBe(DISABLED_REMEDIATION("default"));
       });
@@ -305,7 +306,7 @@ describe("AlertZeroService", () => {
             client.getSpace.mockResolvedValue({ id: "obs", solution });
             client.getAlertZeroSetting.mockResolvedValue(setting);
 
-            const status = await service.getStatus({ spaceId: "obs" });
+            const status = await runInSpace("obs", () => service.getStatus());
 
             expect(status).toMatchObject({
               state: "space_unsupported",
@@ -327,7 +328,7 @@ describe("AlertZeroService", () => {
         client.getSpace.mockResolvedValue(space);
         client.getAlertZeroSetting.mockResolvedValue(true);
 
-        const status = await service.getStatus({ spaceId: "legacy" });
+        const status = await runInSpace("legacy", () => service.getStatus());
 
         expect(status).toMatchObject({
           state: "space_unsupported",
@@ -349,7 +350,7 @@ describe("AlertZeroService", () => {
         else client.getSpace.mockRejectedValue(httpError(500, "boom"));
         client.getAlertZeroSetting.mockResolvedValue(false);
 
-        const status = await service.getStatus({ spaceId: "legacy" });
+        const status = await runInSpace("legacy", () => service.getStatus());
 
         expect(status).toMatchObject({
           state: "disabled_in_space",
@@ -369,7 +370,7 @@ describe("AlertZeroService", () => {
           client.getSpace.mockResolvedValue(space);
           client.getAlertZeroSetting.mockRejectedValue(httpError(403, "Forbidden"));
 
-          const status = await service.getStatus({ spaceId: "legacy" });
+          const status = await runInSpace("legacy", () => service.getStatus());
 
           expect(status).toMatchObject({
             state: "disabled_in_space",
@@ -385,7 +386,7 @@ describe("AlertZeroService", () => {
         client.getSpace.mockResolvedValue({ id: "sec", solution: "security" });
         client.getAlertZeroSetting.mockRejectedValue(httpError(403, "Forbidden"));
 
-        const status = await service.getStatus({ spaceId: "sec" });
+        const status = await runInSpace("sec", () => service.getStatus());
 
         expect(status).toMatchObject({
           state: "disabled_in_space",
@@ -400,7 +401,7 @@ describe("AlertZeroService", () => {
         client.getSpace.mockResolvedValue({ id: "sec", solution: "security" });
         client.getAlertZeroSetting.mockResolvedValue(true);
 
-        const status = await service.getStatus({ spaceId: "sec" });
+        const status = await runInSpace("sec", () => service.getStatus());
 
         expect(status).toMatchObject({
           state: "unreachable",
@@ -417,14 +418,16 @@ describe("AlertZeroService", () => {
         client.getSpace.mockResolvedValue(undefined);
         client.getAlertZeroSetting.mockResolvedValue(true);
 
-        const status = await service.getStatus({ spaceId: "no-such-space" });
+        const status = await runInSpace("no-such-space", () => service.getStatus());
 
         expect(client.getSpace).toHaveBeenCalledWith("no-such-space");
         expect(status).toMatchObject({
           state: "space_not_found",
           available: false,
           reason: 'Space "no-such-space" doesn\'t exist in this Kibana.',
-          remediation: "Check the space id (Stack Management → Spaces), or omit spaceId to use the default space.",
+          remediation:
+            "Check the space id (Stack Management → Spaces), or omit space to use the server's configured space. " +
+            "If that is the space that doesn't exist, correct spaceId in the server's cluster configuration.",
           httpStatus: 404,
         });
       });
@@ -469,7 +472,7 @@ describe("AlertZeroService", () => {
         it("is unreachable, not space_not_found, for any other space", async () => {
           const { service } = nothingAnswers();
 
-          expect(await service.getStatus({ spaceId: "soc" })).toMatchObject({ ...NO_KIBANA_API, spaceId: "soc" });
+          expect(await runInSpace("soc", () => service.getStatus())).toMatchObject({ ...NO_KIBANA_API, spaceId: "soc" });
         });
 
         it("is unreachable when capabilities failed another way and the default space, which always exists, is not found", async () => {
@@ -495,7 +498,7 @@ describe("AlertZeroService", () => {
         client.getSpace.mockResolvedValue(undefined);
         client.getAlertZeroSetting.mockRejectedValue(bareNotFound());
 
-        const status = await service.getStatus({ spaceId: "no-such-space" });
+        const status = await runInSpace("no-such-space", () => service.getStatus());
 
         expect(status).toMatchObject({
           state: "space_not_found",
@@ -509,20 +512,20 @@ describe("AlertZeroService", () => {
         client.getCapabilities.mockRejectedValue(httpError(500, "boom"));
         client.getSpace.mockResolvedValue(undefined);
 
-        expect((await service.getStatus({ spaceId: "no-such-space" })).state).toBe("space_not_found");
+        expect((await runInSpace("no-such-space", () => service.getStatus())).state).toBe("space_not_found");
       });
 
       it("blames the solution view, hedged, when the setting is on but the space can't be read", async () => {
         const { client, service } = gate404();
-        client.getSpace.mockRejectedValue(httpError(403, "Unauthorized to get sumo-demo space"));
+        client.getSpace.mockRejectedValue(httpError(403, "Unauthorized to get finance-emea space"));
         client.getAlertZeroSetting.mockResolvedValue(true);
 
-        const status = await service.getStatus({ spaceId: "sumo-demo" });
+        const status = await runInSpace("finance-emea", () => service.getStatus());
 
         expect(status).toMatchObject({
           state: "space_unsupported",
           reason:
-            'Alert Zero is turned on in space "sumo-demo" but Kibana still answers 404, most likely because ' +
+            'Alert Zero is turned on in space "finance-emea" but Kibana still answers 404, most likely because ' +
             "this Kibana doesn't support the space's solution view (the space couldn't be read to confirm).",
           remediation: SOLUTION_VIEW_REMEDIATION,
           httpStatus: 404,
@@ -534,7 +537,7 @@ describe("AlertZeroService", () => {
         client.getSpace.mockResolvedValue({ id: "obs", solution: "oblt" });
         client.getAlertZeroSetting.mockRejectedValue(httpError(403, "Forbidden"));
 
-        expect((await service.getStatus({ spaceId: "obs" })).state).toBe("space_unsupported");
+        expect((await runInSpace("obs", () => service.getStatus())).state).toBe("space_unsupported");
       });
 
       it("names both possible causes when neither the space nor the setting can be read", async () => {
@@ -542,12 +545,12 @@ describe("AlertZeroService", () => {
         client.getSpace.mockRejectedValue(httpError(500, "boom"));
         client.getAlertZeroSetting.mockRejectedValue(new TypeError("socket hang up"));
 
-        const status = await service.getStatus({ spaceId: "sumo-demo" });
+        const status = await runInSpace("finance-emea", () => service.getStatus());
 
         expect(status).toMatchObject({
           state: "disabled_in_space",
-          reason: AMBIGUOUS_REASON("sumo-demo"),
-          remediation: DISABLED_REMEDIATION("sumo-demo"),
+          reason: AMBIGUOUS_REASON("finance-emea"),
+          remediation: DISABLED_REMEDIATION("finance-emea"),
           httpStatus: 404,
         });
       });
@@ -564,7 +567,7 @@ describe("AlertZeroService", () => {
           const { client, service } = gate404(HIDDEN);
           client.getSpace.mockResolvedValue({ id: "sec", solution: "security", disabledFeatures: ["apm", "enterpriseSearch"] });
 
-          const status = await service.getStatus({ spaceId: "sec" });
+          const status = await runInSpace("sec", () => service.getStatus());
 
           expect(status).toMatchObject({
             state: "missing_privileges",
@@ -582,7 +585,7 @@ describe("AlertZeroService", () => {
           // Kibana lists the features a solution view hides in `disabledFeatures`.
           client.getSpace.mockResolvedValue({ id: "obs", solution: "oblt", disabledFeatures: ["alertzero", "siemV5"] });
 
-          const status = await service.getStatus({ spaceId: "obs" });
+          const status = await runInSpace("obs", () => service.getStatus());
 
           expect(status).toMatchObject({
             state: "space_unsupported",
@@ -601,7 +604,7 @@ describe("AlertZeroService", () => {
             const { client, service } = gate404(HIDDEN);
             client.getSpace.mockResolvedValue(space);
 
-            const status = await service.getStatus({ spaceId: "legacy" });
+            const status = await runInSpace("legacy", () => service.getStatus());
 
             expect(status).toMatchObject({
               state: "space_unsupported",
@@ -623,7 +626,7 @@ describe("AlertZeroService", () => {
           const { client, service } = gate404(HIDDEN);
           client.getSpace.mockImplementation(lookup);
 
-          const status = await service.getStatus({ spaceId: "legacy" });
+          const status = await runInSpace("legacy", () => service.getStatus());
 
           expect(status).toMatchObject({
             state: "missing_privileges",
@@ -847,11 +850,11 @@ describe("AlertZeroService", () => {
       client.getCapabilities.mockResolvedValue(CAPS);
       client.getInvestigationsCount.mockRejectedValue(httpError(404, "Not Found"));
 
-      const out = await service.listOpenProposals({ spaceId: "ad-test", scope: "mine" });
+      const out = await runInSpace("legal-lab", () => service.listOpenProposals({ scope: "mine" }));
 
       expect(client.getProposalsByCategory).not.toHaveBeenCalled();
       expect(out).toMatchObject({
-        spaceId: "ad-test",
+        spaceId: "legal-lab",
         kibanaUrl: KIBANA_URL,
         scope: "mine",
         category: "all",
@@ -882,7 +885,7 @@ describe("AlertZeroService", () => {
 
       expect(client.getProposalsByCategory).toHaveBeenCalledTimes(3);
       for (const category of ["respond", "investigate", "configure"]) {
-        expect(client.getProposalsByCategory).toHaveBeenCalledWith(category, { size: 100, from: 0 }, "default");
+        expect(client.getProposalsByCategory).toHaveBeenCalledWith(category, { size: 100, from: 0 });
       }
       expect(out.proposals.map((p) => p.id)).toEqual(["crit", "inv", "expired", "low-old"]);
       expect(out.countsByCategory).toEqual({ respond: 3, investigate: 1, configure: 0 });
@@ -919,7 +922,7 @@ describe("AlertZeroService", () => {
         { uid: "other", username: "bob" },
       ]);
       expect(cfg?.assignedToMe).toBe(true);
-      expect(client.bulkGetUserProfiles).toHaveBeenCalledWith(expect.arrayContaining(["me", "other"]), "default");
+      expect(client.bulkGetUserProfiles).toHaveBeenCalledWith(expect.arrayContaining(["me", "other"]));
 
       const unassigned = await service.listOpenProposals({ scope: "unassigned" });
       expect(unassigned.proposals.map((p) => p.id)).toEqual(["nobody"]);
@@ -1055,7 +1058,7 @@ describe("AlertZeroService", () => {
 
       const mine = await service.listOpenProposals({ scope: "mine" });
 
-      expect(client.bulkGetUserProfiles).toHaveBeenCalledWith(["me"], "default");
+      expect(client.bulkGetUserProfiles).toHaveBeenCalledWith(["me"]);
       expect(mine.proposals.map((p) => p.id)).toEqual(["single"]);
       expect(mine.proposals[0].assignees).toEqual([{ uid: "me", username: "elastic" }]);
       expect(mine.proposals[0].assignedToMe).toBe(true);
@@ -1090,12 +1093,11 @@ describe("AlertZeroService", () => {
           ],
         });
 
-        const out = await service.listOpenProposals({ spaceId: "sec" });
+        const out = await runInSpace("sec", () => service.listOpenProposals());
 
         expect(client.listInvestigations).toHaveBeenCalledTimes(1);
-        const [ids, space] = client.listInvestigations.mock.calls[0];
+        const [ids] = client.listInvestigations.mock.calls[0];
         expect([...ids].sort()).toEqual(["c1", "c2", "c3", "c4"]);
-        expect(space).toBe("sec");
         const entityIds = Object.fromEntries(out.proposals.map((p) => [p.id, p.entityIds]));
         expect(entityIds).toEqual({
           a1: ["host:win-01", "user:jsmith"],
@@ -1196,13 +1198,13 @@ describe("AlertZeroService", () => {
     });
   });
 
-  it("getProposal delegates with the default space", async () => {
+  it("getProposal delegates to the client", async () => {
     const { client, service } = setup();
     client.getProposal.mockResolvedValue(item());
 
     await service.getProposal({ proposalId: "p1" });
 
-    expect(client.getProposal).toHaveBeenCalledWith("p1", "default");
+    expect(client.getProposal).toHaveBeenCalledWith("p1");
   });
 
   describe("getProposalDetail", () => {
@@ -1231,10 +1233,10 @@ describe("AlertZeroService", () => {
         })
       );
 
-      const out = await service.getProposalDetail({ proposalId: "v2", spaceId: "sec" });
+      const out = await runInSpace("sec", () => service.getProposalDetail({ proposalId: "v2" }));
 
-      expect(client.getProposal).toHaveBeenCalledWith("v2", "sec");
-      expect(client.listProposalsByConversation).toHaveBeenCalledWith("c1", { size: 100, from: 0 }, "sec");
+      expect(client.getProposal).toHaveBeenCalledWith("v2");
+      expect(client.listProposalsByConversation).toHaveBeenCalledWith("c1", { size: 100, from: 0 });
       expect(out.revisionChain.map((p) => p.id)).toEqual(["v1", "v2"]);
       expect(out.siblings.map((p) => p.id)).toEqual(["other"]);
       expect(out.proposal).toMatchObject({
@@ -1336,9 +1338,9 @@ describe("AlertZeroService", () => {
       const { client, service } = setupRule(withAction(actionWorkflowId, actionInput));
       client.getRuleById.mockResolvedValue({ id: "so-1", name: "Rule" });
 
-      const out = await service.getProposalDetail({ proposalId: "r1", spaceId: "sec" });
+      const out = await runInSpace("sec", () => service.getProposalDetail({ proposalId: "r1" }));
 
-      expect(client.getRuleById).toHaveBeenCalledWith("so-1", "sec");
+      expect(client.getRuleById).toHaveBeenCalledWith("so-1");
       expect(client.getRuleByRuleId).not.toHaveBeenCalled();
       expect(out.ruleContext).toEqual({ current: { id: "so-1", name: "Rule" } });
     });
@@ -1349,7 +1351,7 @@ describe("AlertZeroService", () => {
       client.getRuleByRuleId.mockRejectedValueOnce(httpError(404, 'rule_id: "sig-1" not found'));
 
       const missing = await service.getProposalDetail({ proposalId: "r1" });
-      expect(client.getRuleByRuleId).toHaveBeenCalledWith("sig-1", "default");
+      expect(client.getRuleByRuleId).toHaveBeenCalledWith("sig-1");
       expect(missing.ruleContext).toEqual({ error: "Not installed yet" });
 
       client.getRuleByRuleId.mockResolvedValueOnce({ rule_id: "sig-1", version: 2 });
@@ -1423,10 +1425,10 @@ describe("AlertZeroService", () => {
         },
       ]);
 
-      const out = await service.getInvestigation({ conversationId: "c1", spaceId: "sec" });
+      const out = await runInSpace("sec", () => service.getInvestigation({ conversationId: "c1" }));
 
-      expect(client.getConversation).toHaveBeenCalledWith("c1", "sec");
-      expect(client.getConversationAttachments).toHaveBeenCalledWith("c1", "sec");
+      expect(client.getConversation).toHaveBeenCalledWith("c1");
+      expect(client.getConversationAttachments).toHaveBeenCalledWith("c1");
       expect(out.conversation.attachments.map((a) => a.id)).toEqual([alerts.id, "ad", "old"]);
       expect(out.conversation.attachments[2].active).toBe(false);
       expect(out.conversation.rounds).toEqual([]);
@@ -1509,7 +1511,7 @@ describe("AlertZeroService", () => {
 
       const out = await service.getInvestigation({ conversationId: "c1" });
 
-      expect(client.bulkGetUserProfiles).toHaveBeenCalledWith(["u1"], "default");
+      expect(client.bulkGetUserProfiles).toHaveBeenCalledWith(["u1"]);
       expect(out.assignees).toEqual([{ uid: "u1", username: "analyst" }]);
     });
 
@@ -1810,7 +1812,7 @@ describe("AlertZeroService", () => {
         const { client, service } = setupInvestigation([listed]);
         client.searchAlertsByIds.mockRejectedValue(FORBIDDEN);
 
-        const out = await service.getInvestigation({ conversationId: "c1", spaceId: "soc" });
+        const out = await runInSpace("soc", () => service.getInvestigation({ conversationId: "c1" }));
 
         expect(out.conversation.id).toBe("c1");
         expect(out.conversation.attachments).toEqual([listed]);
@@ -1819,7 +1821,7 @@ describe("AlertZeroService", () => {
         expect(out).not.toHaveProperty("alertsTruncated");
       });
 
-      it("names the default space's index when no space is given", async () => {
+      it("names the default space's index outside a tool call", async () => {
         const { client, service } = setupInvestigation([attachment("security.alerts", { alertIds: ["a1"] })]);
         client.searchAlertsByIds.mockRejectedValue(FORBIDDEN);
 
@@ -1836,7 +1838,7 @@ describe("AlertZeroService", () => {
         const { client, service } = setupInvestigation([attachment("security.alerts", { alertIds: ["a1"] })]);
         client.searchAlertsByIds.mockRejectedValue(error);
 
-        const out = await service.getInvestigation({ conversationId: "c1", spaceId: "soc" });
+        const out = await runInSpace("soc", () => service.getInvestigation({ conversationId: "c1" }));
 
         expect(out.alertsError).toBe(NO_READ_PRIVILEGE("soc"));
       });
@@ -1891,7 +1893,7 @@ describe("AlertZeroService", () => {
         const { client, service } = setupInvestigation([attachment("security.alerts", { alertIds: ["a1"] })]);
         client.searchAlertsByIds.mockRejectedValue(error);
 
-        const out = await service.getInvestigation({ conversationId: "c1", spaceId: "soc" });
+        const out = await runInSpace("soc", () => service.getInvestigation({ conversationId: "c1" }));
 
         expect(out.alerts).toEqual({});
         expect(out.alertsError).toBe(expected);
@@ -1913,7 +1915,7 @@ describe("AlertZeroService", () => {
         ]);
         client.searchAlertsByTags.mockRejectedValue(FORBIDDEN);
 
-        const out = await service.getInvestigation({ conversationId: "c1", spaceId: "soc" });
+        const out = await runInSpace("soc", () => service.getInvestigation({ conversationId: "c1" }));
 
         expect(out.alerts).toEqual({});
         // No empty id list and no total of 0: either would say "this attachment has no alerts".
@@ -1933,7 +1935,7 @@ describe("AlertZeroService", () => {
           throw FORBIDDEN;
         });
 
-        const out = await service.getInvestigation({ conversationId: "c1", spaceId: "soc" });
+        const out = await runInSpace("soc", () => service.getInvestigation({ conversationId: "c1" }));
 
         expect(out.alertsError).toBe(NO_READ_PRIVILEGE("soc"));
         expect(logger.warn).toHaveBeenCalledTimes(3);
@@ -1969,7 +1971,7 @@ describe("AlertZeroService", () => {
         client.searchAlertsByIds.mockRejectedValue(FORBIDDEN);
         client.canReadAlertsIndex.mockResolvedValue(false);
 
-        const out = await service.getInvestigation({ conversationId: "c1", spaceId: "soc" });
+        const out = await runInSpace("soc", () => service.getInvestigation({ conversationId: "c1" }));
 
         expect(out.alertsError).toBe(NO_READ_PRIVILEGE("soc"));
         expect(client.canReadAlertsIndex).not.toHaveBeenCalled();
@@ -1985,7 +1987,7 @@ describe("AlertZeroService", () => {
         client.searchAlertsByIds.mockRejectedValue(new Error("es down"));
         client.canReadAlertsIndex.mockResolvedValue(false);
 
-        const out = await service.getInvestigation({ conversationId: "c1", spaceId: "soc" });
+        const out = await runInSpace("soc", () => service.getInvestigation({ conversationId: "c1" }));
 
         expect(out.alertsError).toBe("The alerts behind this investigation could not be loaded: es down.");
         expect(client.canReadAlertsIndex).not.toHaveBeenCalled();
@@ -2001,26 +2003,26 @@ describe("AlertZeroService", () => {
           const { client, service } = setupInvestigation([listed]);
           client.canReadAlertsIndex.mockResolvedValue(false);
 
-          const out = await service.getInvestigation({ conversationId: "c1", spaceId: "ad-ab" });
+          const out = await runInSpace("hr-apac", () => service.getInvestigation({ conversationId: "c1" }));
 
           expect(out.conversation.attachments).toEqual([listed]);
           expect(out.alerts).toEqual({});
-          expect(out.alertsError).toBe(NO_READ_PRIVILEGE("ad-ab"));
+          expect(out.alertsError).toBe(NO_READ_PRIVILEGE("hr-apac"));
           expect(client.canReadAlertsIndex).toHaveBeenCalledTimes(1);
-          expect(client.canReadAlertsIndex).toHaveBeenCalledWith("ad-ab");
+          expect(client.canReadAlertsIndex).toHaveBeenCalledWith();
         });
 
         it("drops a tag attachment's empty list and zero total when the key lacks read", async () => {
           const { client, service } = setupInvestigation([attachment("security.alerts", { tags: [TAG] }, { id: "tagged" })]);
           client.canReadAlertsIndex.mockResolvedValue(false);
 
-          const out = await service.getInvestigation({ conversationId: "c1", spaceId: "ad-ab" });
+          const out = await runInSpace("hr-apac", () => service.getInvestigation({ conversationId: "c1" }));
 
           expect(out.alerts).toEqual({});
           // Neither "no alerts" nor "0 alerts": the attachment reads as not loaded.
           expect(out).not.toHaveProperty("attachmentAlertIds");
           expect(out).not.toHaveProperty("attachmentAlertTotals");
-          expect(out.alertsError).toBe(NO_READ_PRIVILEGE("ad-ab"));
+          expect(out.alertsError).toBe(NO_READ_PRIVILEGE("hr-apac"));
         });
 
         it("keeps what did load, and checks once, when several lookups came back short", async () => {
@@ -2035,12 +2037,12 @@ describe("AlertZeroService", () => {
           );
           client.canReadAlertsIndex.mockResolvedValue(false);
 
-          const out = await service.getInvestigation({ conversationId: "c1", spaceId: "ad-ab" });
+          const out = await runInSpace("hr-apac", () => service.getInvestigation({ conversationId: "c1" }));
 
           expect(Object.keys(out.alerts).sort()).toEqual(["found", "m1"]);
           expect(out.attachmentAlertIds).toEqual({ matched: ["m1"] });
           expect(out.attachmentAlertTotals).toEqual({ matched: 3 });
-          expect(out.alertsError).toBe(NO_READ_PRIVILEGE("ad-ab"));
+          expect(out.alertsError).toBe(NO_READ_PRIVILEGE("hr-apac"));
           expect(client.canReadAlertsIndex).toHaveBeenCalledTimes(1);
         });
 
@@ -2050,7 +2052,7 @@ describe("AlertZeroService", () => {
           ]);
           client.canReadAlertsIndex.mockResolvedValue(true);
 
-          const out = await service.getInvestigation({ conversationId: "c1", spaceId: "ad-ab" });
+          const out = await runInSpace("hr-apac", () => service.getInvestigation({ conversationId: "c1" }));
 
           expect(client.canReadAlertsIndex).toHaveBeenCalledTimes(1);
           expect(out.alerts).toEqual({});
@@ -2069,14 +2071,14 @@ describe("AlertZeroService", () => {
           ]);
           client.canReadAlertsIndex.mockImplementation(answer);
 
-          const out = await service.getInvestigation({ conversationId: "c1", spaceId: "ad-ab" });
+          const out = await runInSpace("hr-apac", () => service.getInvestigation({ conversationId: "c1" }));
 
           expect(out.alerts).toEqual({});
           expect(out.attachmentAlertIds).toEqual({ both: [] });
           expect(out.attachmentAlertTotals).toEqual({ both: 0 });
           expect(out).not.toHaveProperty("alertsError");
           expect(logger.warn).toHaveBeenCalledTimes(1);
-          expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining(".alerts-security.alerts-ad-ab"));
+          expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining(".alerts-security.alerts-hr-apac"));
         });
 
         it("doesn't check privileges when every listed alert was found and every tag matched", async () => {
@@ -2138,13 +2140,12 @@ describe("AlertZeroService", () => {
         .mockResolvedValueOnce({ ...stored, decision: "approved", status: "executing" });
       client.approveProposal.mockResolvedValue(stored);
 
-      const out = await service.approveProposal({ proposalId: "p1", rationale: "confirmed", spaceId: "sec" });
+      const out = await runInSpace("sec", () => service.approveProposal({ proposalId: "p1", rationale: "confirmed" }));
 
-      expect(client.approveProposal).toHaveBeenCalledWith(
-        "p1",
-        { actionInput: { endpoint_ids: ["e1", "e2"] }, rationale: "confirmed" },
-        "sec"
-      );
+      expect(client.approveProposal).toHaveBeenCalledWith("p1", {
+        actionInput: { endpoint_ids: ["e1", "e2"] },
+        rationale: "confirmed",
+      });
       expect(out).toEqual({
         ok: true,
         decisionRecorded: true,
@@ -2161,7 +2162,7 @@ describe("AlertZeroService", () => {
 
       const out = await service.approveProposal({ proposalId: "p1", actionInput: { endpoint_ids: ["e9"] } });
 
-      expect(client.approveProposal).toHaveBeenCalledWith("p1", { actionInput: { endpoint_ids: ["e9"] } }, "default");
+      expect(client.approveProposal).toHaveBeenCalledWith("p1", { actionInput: { endpoint_ids: ["e9"] } });
       expect(client.getProposal).toHaveBeenCalledTimes(1);
       expect(out.decisionRecorded).toBe(true);
     });
@@ -2330,7 +2331,7 @@ describe("AlertZeroService", () => {
         /** Each read-back's start and the timeout it was given, relative to `origin`. */
         function recordReads(client: MockedClient, origin: number): { at: number; timeoutMs: number | undefined }[] {
           const reads: { at: number; timeoutMs: number | undefined }[] = [];
-          client.getProposal.mockImplementation((_id, _space, options) => {
+          client.getProposal.mockImplementation((_id, options) => {
             reads.push({ at: Date.now() - origin, timeoutMs: options?.timeoutMs });
             return never();
           });
@@ -2379,7 +2380,7 @@ describe("AlertZeroService", () => {
             error: "Kibana didn't answer within 10 s when reading the proposal, so the approval was not sent.",
           });
           expect(ms).toBe(10_000);
-          expect(client.getProposal).toHaveBeenCalledWith("p1", "default", { timeoutMs: 10_000 });
+          expect(client.getProposal).toHaveBeenCalledWith("p1", { timeoutMs: 10_000 });
           expect(client.approveProposal).not.toHaveBeenCalled();
         });
 
@@ -2473,20 +2474,17 @@ describe("AlertZeroService", () => {
       client.dismissProposal.mockResolvedValue(item());
       client.getProposal.mockResolvedValue(item({ decision: "dismissed", status: "no_action", dismissReason: "other" }));
 
-      const out = await service.dismissProposal({
-        proposalId: "p1",
-        dismissReason: "other",
-        rationale: "test host",
-        spaceId: "sec",
-      });
+      const out = await runInSpace("sec", () =>
+        service.dismissProposal({ proposalId: "p1", dismissReason: "other", rationale: "test host" })
+      );
 
-      expect(client.dismissProposal).toHaveBeenCalledWith("p1", { dismissReason: "other", rationale: "test host" }, "sec");
+      expect(client.dismissProposal).toHaveBeenCalledWith("p1", { dismissReason: "other", rationale: "test host" });
       expect(out.ok).toBe(true);
       expect(out.decisionRecorded).toBe(true);
 
       client.dismissProposal.mockClear();
       await service.dismissProposal({ proposalId: "p1", dismissReason: "false_positive" });
-      expect(client.dismissProposal).toHaveBeenCalledWith("p1", { dismissReason: "false_positive" }, "default");
+      expect(client.dismissProposal).toHaveBeenCalledWith("p1", { dismissReason: "false_positive" });
     });
 
     it("maps HTTP failures to ok:false", async () => {

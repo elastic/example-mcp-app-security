@@ -316,7 +316,7 @@ describe("DecisionBar — to-do proposals", () => {
 
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(callsTo(api, ALERT_ZERO_APP_TOOLS.approve)).toEqual([
-      { proposalId: proposal.id, actionInput: undefined, rationale: undefined, spaceId: SPACE },
+      { proposalId: proposal.id, actionInput: undefined, rationale: undefined, space: SPACE },
     ]);
     expect(screen.getByText("Marked as applied")).toBeInTheDocument();
     expect(screen.queryByText(/Applying…/)).toBeNull();
@@ -370,7 +370,7 @@ describe("DecisionBar — approve", () => {
       proposalId: proposal.id,
       actionInput: proposal.actionInput,
       rationale: "Confirmed with the IR lead",
-      spaceId: SPACE,
+      space: SPACE,
     });
     expect(args.actionInput).toBe(proposal.actionInput);
     expect(screen.getByText("Approved — Alert Zero is applying the action")).toBeInTheDocument();
@@ -403,7 +403,7 @@ describe("DecisionBar — approve", () => {
       proposalId: proposal.id,
       actionInput: undefined,
       rationale: undefined,
-      spaceId: SPACE,
+      space: SPACE,
     });
     expect(screen.getByText("Approved")).toBeInTheDocument();
     expect(reload).toHaveBeenCalledTimes(1);
@@ -524,7 +524,7 @@ describe("DecisionBar — decline", () => {
 
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(callsTo(api, ALERT_ZERO_APP_TOOLS.dismiss)).toEqual([
-      { proposalId: proposal.id, dismissReason: "other", rationale: "Owned by the network team", spaceId: SPACE },
+      { proposalId: proposal.id, dismissReason: "other", rationale: "Owned by the network team", space: SPACE },
     ]);
     expect(screen.getByText("Declined")).toBeInTheDocument();
     expect(reload).toHaveBeenCalledTimes(1);
@@ -543,7 +543,7 @@ describe("DecisionBar — decline", () => {
       proposalId: FULL_PROPOSAL.id,
       dismissReason: "false_positive",
       rationale: undefined,
-      spaceId: SPACE,
+      space: SPACE,
     });
   });
 
@@ -562,7 +562,7 @@ describe("DecisionBar — decline", () => {
 
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(callsTo(api, ALERT_ZERO_APP_TOOLS.dismiss)).toEqual([
-      { proposalId: proposal.id, dismissReason: "no_reason", rationale: undefined, spaceId: SPACE },
+      { proposalId: proposal.id, dismissReason: "no_reason", rationale: undefined, space: SPACE },
     ]);
   });
 
@@ -650,7 +650,7 @@ describe("DecisionBar — applying", () => {
     expect(callsTo(api, ALERT_ZERO_APP_TOOLS.detail)).toHaveLength(0);
 
     await advance(APPLY_POLL_INTERVAL_MS);
-    expect(callsTo(api, ALERT_ZERO_APP_TOOLS.detail)).toEqual([{ proposalId: FULL_PROPOSAL.id, spaceId: SPACE }]);
+    expect(callsTo(api, ALERT_ZERO_APP_TOOLS.detail)).toEqual([{ proposalId: FULL_PROPOSAL.id, space: SPACE }]);
     await advance(APPLY_POLL_INTERVAL_MS);
     expect(callsTo(api, ALERT_ZERO_APP_TOOLS.detail)).toHaveLength(2);
     expect(reload).not.toHaveBeenCalled();

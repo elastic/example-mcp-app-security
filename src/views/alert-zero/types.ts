@@ -23,6 +23,7 @@ export interface LoadedProposalDetail {
 export interface ProposalDetailProps {
   /** Selected list row, so the header renders before the detail call returns. */
   readonly card: AlertZeroProposalCard;
+  /** Kibana space the list result came from; the detail and investigation are read from it. */
   readonly spaceId: string;
   readonly kibanaUrl: string;
   readonly api: AlertZeroApi;

@@ -13,6 +13,7 @@ import type {
   SecurityAlert,
 } from "../../shared/types.js";
 import type { AlertsClient } from "../client/alertsClient.js";
+import { isMissingIndexError, type ByIdWriteResult } from "../shared/space-context.js";
 import { toScalar } from "../../shared/field-utils.js";
 
 /** Time window (ms) on either side of an alert used to gather host context. */
@@ -154,11 +155,11 @@ export class AlertsService {
 
   /**
    * Mark a single alert as `acknowledged`. Delegates to the bulk path because
-   * the single-document `_update` API does not accept wildcard index patterns
-   * (`.alerts-security.alerts-*`), but `_update_by_query` does.
+   * the single-document `_update` API on the alerts alias only reaches its
+   * write index, while `_update_by_query` covers every backing index.
    */
-  async acknowledgeAlert(alertId: string): Promise<void> {
-    await this.acknowledgeAlerts([alertId]);
+  async acknowledgeAlert(alertId: string): Promise<ByIdWriteResult> {
+    return this.acknowledgeAlerts([alertId]);
   }
 
   /**
@@ -168,7 +169,7 @@ export class AlertsService {
    */
   async acknowledgeAlerts(
     alertIds: readonly string[]
-  ): Promise<{ updated: number }> {
+  ): Promise<ByIdWriteResult> {
     return this.setAlertWorkflowStatus(alertIds, "acknowledged");
   }
 
@@ -176,21 +177,50 @@ export class AlertsService {
    * Set the workflow status (`open` | `acknowledged` | `closed`) on a set of
    * security alerts in bulk. Used by the acknowledge / unacknowledge tools so
    * the Alert Triage UI can offer an Undo affordance after acknowledging.
+   *
+   * Only the call's space is updated, so an id from another space changes
+   * nothing: `notFound` then names the ids that aren't in this space.
    */
   async setAlertWorkflowStatus(
     alertIds: readonly string[],
     status: "open" | "acknowledged" | "closed"
-  ): Promise<{ updated: number }> {
+  ): Promise<ByIdWriteResult> {
     if (alertIds.length === 0) return { updated: 0 };
-    const result = await this.options.alertsClient.updateAlertsByQuery({
-      query: { ids: { values: alertIds } },
-      script: {
-        source: 'ctx._source["kibana.alert.workflow_status"] = params.status',
-        lang: "painless",
-        params: { status },
-      },
-    });
-    return { updated: result.updated };
+    let updated: number;
+    try {
+      const result = await this.options.alertsClient.updateAlertsByQuery({
+        query: { ids: { values: alertIds } },
+        script: {
+          source: 'ctx._source["kibana.alert.workflow_status"] = params.status',
+          lang: "painless",
+          params: { status },
+        },
+      });
+      updated = result.updated;
+    } catch (e) {
+      // A space Kibana hasn't set up alerts in has none to update.
+      if (!isMissingIndexError(e)) throw e;
+      updated = 0;
+    }
+    const ids = [...new Set(alertIds)];
+    if (updated >= ids.length) return { updated };
+    const notFound = updated === 0 ? ids : await this.alertIdsNotFound(ids);
+    return { updated, ...(notFound ? { notFound } : {}) };
+  }
+
+  /** The ids with no alert in the call's space; `undefined` when that can't be read. */
+  private async alertIdsNotFound(ids: readonly string[]): Promise<string[] | undefined> {
+    try {
+      const result = await this.options.alertsClient.searchAlerts({
+        size: Math.min(ids.length, 10_000),
+        _source: false,
+        query: { ids: { values: ids } },
+      });
+      const found = new Set(result.hits.hits.map((hit) => hit._id));
+      return ids.filter((id) => !found.has(id));
+    } catch {
+      return undefined;
+    }
   }
 
   private async getProcessEvents(

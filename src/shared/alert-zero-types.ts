@@ -473,41 +473,31 @@ export interface AlertZeroDecisionResult {
   readonly httpStatus?: number;
 }
 
-export interface AlertZeroSpaceOption {
-  readonly spaceId?: string;
-}
-
-/** The service surface tools depend on. Implemented by `AlertZeroService`. */
+/**
+ * The service surface tools depend on. Implemented by `AlertZeroService`.
+ * Every method works in the Kibana space of the tool call in progress (the
+ * tool's `space` argument, else the configured space); none takes a space.
+ */
 export interface AlertZeroServiceApi {
   readonly kibanaUrl: string;
-  getStatus(opts?: AlertZeroSpaceOption): Promise<AlertZeroStatus>;
-  listOpenProposals(
-    opts?: AlertZeroSpaceOption & {
-      readonly scope?: ProposalScope;
-      readonly category?: AlertZeroCategoryFilter;
-    },
-  ): Promise<AlertZeroListResult>;
-  getProposal(opts: AlertZeroSpaceOption & { readonly proposalId: string }): Promise<ProposalWithMetadata>;
-  getProposalDetail(
-    opts: AlertZeroSpaceOption & { readonly proposalId: string },
-  ): Promise<AlertZeroProposalDetail>;
-  getInvestigation(
-    opts: AlertZeroSpaceOption & { readonly conversationId: string },
-  ): Promise<AlertZeroInvestigation>;
-  approveProposal(
-    opts: AlertZeroSpaceOption & {
-      readonly proposalId: string;
-      readonly actionInput?: Record<string, unknown>;
-      readonly rationale?: string;
-    },
-  ): Promise<AlertZeroDecisionResult>;
-  dismissProposal(
-    opts: AlertZeroSpaceOption & {
-      readonly proposalId: string;
-      readonly dismissReason: DismissReason;
-      readonly rationale?: string;
-    },
-  ): Promise<AlertZeroDecisionResult>;
+  getStatus(): Promise<AlertZeroStatus>;
+  listOpenProposals(opts?: {
+    readonly scope?: ProposalScope;
+    readonly category?: AlertZeroCategoryFilter;
+  }): Promise<AlertZeroListResult>;
+  getProposal(opts: { readonly proposalId: string }): Promise<ProposalWithMetadata>;
+  getProposalDetail(opts: { readonly proposalId: string }): Promise<AlertZeroProposalDetail>;
+  getInvestigation(opts: { readonly conversationId: string }): Promise<AlertZeroInvestigation>;
+  approveProposal(opts: {
+    readonly proposalId: string;
+    readonly actionInput?: Record<string, unknown>;
+    readonly rationale?: string;
+  }): Promise<AlertZeroDecisionResult>;
+  dismissProposal(opts: {
+    readonly proposalId: string;
+    readonly dismissReason: DismissReason;
+    readonly rationale?: string;
+  }): Promise<AlertZeroDecisionResult>;
 }
 
 // ---------------------------------------------------------------------------

@@ -8,6 +8,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import classNames from "classnames";
 import { useToast } from "../../../../shared/components";
+import { SPACE_ARG } from "../../../../shared/spaces";
 import type {
   AlertZeroDecisionResult,
   AlertZeroProposalDetail,
@@ -46,6 +47,7 @@ export interface DecisionBarProps {
   readonly loaded: LoadedProposalDetail;
   readonly reload: () => void;
   readonly api: AlertZeroApi;
+  /** Kibana space the displayed proposal came from; every call the bar makes goes to it. */
   readonly spaceId: string;
   /** Refresh the proposal list (and the open detail) after a decision settles. */
   readonly onDecided: () => void;
@@ -194,7 +196,10 @@ export function DecisionBar({ loaded, reload, api, spaceId, onDecided }: Decisio
     const tick = async () => {
       attempts += 1;
       try {
-        const next = await api.callTool<AlertZeroProposalDetail>(ALERT_ZERO_APP_TOOLS.detail, { proposalId, spaceId });
+        const next = await api.callTool<AlertZeroProposalDetail>(ALERT_ZERO_APP_TOOLS.detail, {
+          proposalId,
+          [SPACE_ARG]: spaceId,
+        });
         if (cancelled) return;
         last = next.proposal;
         setPolled(next.proposal);
