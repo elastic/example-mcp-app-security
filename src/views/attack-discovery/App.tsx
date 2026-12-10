@@ -247,11 +247,14 @@ function rejectionText(what: string, e: unknown): string {
 
 export function App() {
   return (
-    <ToastProvider>
-      <McpAppProvider name="attack-discovery" version="1.0.0">
+    // `ToastProvider` sits inside `McpAppProvider` so that the remount on a Kibana
+    // space change drops pending toasts: their actions (e.g. Undo) belong to the
+    // space they were shown in, and would otherwise run in the new one.
+    <McpAppProvider name="attack-discovery" version="1.0.0">
+      <ToastProvider>
         <AppContent />
-      </McpAppProvider>
-    </ToastProvider>
+      </ToastProvider>
+    </McpAppProvider>
   );
 }
 
