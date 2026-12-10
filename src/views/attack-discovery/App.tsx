@@ -26,6 +26,7 @@ import {
   KpiTile,
   ListSubheader,
   LoadingState,
+  OtherSpacesHint,
   QueryPill,
   RefreshIcon,
   SearchInput,
@@ -228,17 +229,36 @@ function entityRiskColor(level: string): string {
   return "var(--severity-low)";
 }
 
+/**
+ * The server's message when a tool call came back as an MCP error result
+ * (`isError: true`, plain text content), else null. `callServerTool` resolves
+ * on an error result, so a write has to be checked before it is shown as done.
+ */
+function toolErrorMessage(result: unknown): string | null {
+  if (!result || typeof result !== "object" || !(result as { isError?: unknown }).isError) return null;
+  return extractCallResult(result) || "The server returned an error without a message.";
+}
+
+/** `<what>: <why>` for a call that was rejected, or `<what>.` when the rejection says nothing. */
+function rejectionText(what: string, e: unknown): string {
+  const why = e instanceof Error ? e.message.trim() : typeof e === "string" ? e.trim() : "";
+  return why ? `${what}: ${why}` : `${what}.`;
+}
+
 export function App() {
   return (
-    <ToastProvider>
-      <McpAppProvider name="attack-discovery" version="1.0.0">
+    // `ToastProvider` sits inside `McpAppProvider` so that the remount on a Kibana
+    // space change drops pending toasts: their actions (e.g. Undo) belong to the
+    // space they were shown in, and would otherwise run in the new one.
+    <McpAppProvider name="attack-discovery" version="1.0.0">
+      <ToastProvider>
         <AppContent />
-      </McpAppProvider>
-    </ToastProvider>
+      </ToastProvider>
+    </McpAppProvider>
   );
 }
 
-function AppContent() {
+export function AppContent() {
   const [discoveries, setDiscoveries] = useState<AttackDiscoveryFinding[]>([]);
   const [selected, setSelected] = useState<AttackDiscoveryFinding | null>(null);
   const [detail, setDetail] = useState<DiscoveryDetail | null>(null);
@@ -460,18 +480,47 @@ function AppContent() {
         name: "acknowledge-discoveries",
         arguments: { discoveryIds: ids },
       });
+      // Nothing was acknowledged (e.g. the discoveries are not in this space): they stay listed.
+      const failure = toolErrorMessage(result);
+      if (failure) {
+        toast.show({ message: failure, tone: "danger" });
+        return;
+      }
       const text = extractCallResult(result);
       if (text) {
         const data = JSON.parse(text);
         setActionResult(`Acknowledged ${data.updated} discovery(ies)`);
-        setDiscoveries((prev) => prev.filter((d) => !checked.has(d.id)));
-        setChecked(new Set());
         setTimeout(() => setActionResult(null), 5000);
+        // Only some were acknowledged: the result names the ids that were not found, and says so.
+        const notFound = new Set<string>(
+          Array.isArray(data.notFound) ? data.notFound.filter((id: unknown) => typeof id === "string") : [],
+        );
+        const partial = typeof data.message === "string" && data.message ? data.message : null;
+        if (!partial && notFound.size === 0) {
+          setDiscoveries((prev) => prev.filter((d) => !checked.has(d.id)));
+          setChecked(new Set());
+          return;
+        }
+        if (notFound.size > 0) {
+          const acknowledged = new Set(ids.filter((id) => !notFound.has(id)));
+          setDiscoveries((prev) => prev.filter((d) => !acknowledged.has(d.id)));
+          setChecked(new Set(ids.filter((id) => notFound.has(id))));
+        } else {
+          // The server couldn't tell which ones were missing, so the list is reloaded instead.
+          loadDiscoveries();
+        }
+        toast.show({
+          message:
+            partial ??
+            `Acknowledged ${ids.length - notFound.size} of ${ids.length} attack discoveries. The others were not found.`,
+          tone: "danger",
+        });
       }
     } catch (e) {
       console.error("Acknowledge failed:", e);
+      toast.show({ message: rejectionText("Couldn't acknowledge the selected discoveries", e), tone: "danger" });
     }
-  }, [getApp, checked]);
+  }, [getApp, checked, loadDiscoveries, toast]);
 
   const acknowledgeSingleDiscovery = useCallback(async (id: string) => {
     const mcpApp = getApp();
@@ -481,6 +530,12 @@ function AppContent() {
         name: "acknowledge-discoveries",
         arguments: { discoveryIds: [id] },
       });
+      // Nothing was acknowledged (e.g. the discovery is not in this space): it stays listed and open.
+      const failure = toolErrorMessage(result);
+      if (failure) {
+        toast.show({ message: failure, tone: "danger" });
+        return;
+      }
       const text = extractCallResult(result);
       if (text) {
         const data = JSON.parse(text);
@@ -492,8 +547,9 @@ function AppContent() {
       }
     } catch (e) {
       console.error("Acknowledge failed:", e);
+      toast.show({ message: rejectionText("Couldn't acknowledge the discovery", e), tone: "danger" });
     }
-  }, [getApp]);
+  }, [getApp, toast]);
 
   const approveSingleDiscovery = useCallback(async (finding: AttackDiscoveryFinding) => {
     const mcpApp = getApp();
@@ -859,6 +915,9 @@ function AppContent() {
                 ? "A generation is in progress — results will appear here automatically."
                 : "Try adjusting the time range or running a new generation."}
             </div>
+            {!activeQuery && discoveries.length === 0 && (
+              <OtherSpacesHint kind="discoveries" />
+            )}
           </EmptyState>
         ) : groupedDiscoveries ? (
           groupedDiscoveries.length === 0 ? (

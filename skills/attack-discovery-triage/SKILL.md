@@ -31,6 +31,18 @@ MITRE ATT&CK mappings. You assess each finding as a unit, not individual alerts.
 | `manage-cases` | Create/search cases for documenting approved findings |
 | `threat-hunt` | Run ES\|QL queries for deep investigation of entities |
 
+## Kibana spaces
+
+These tools act in the configured Kibana space unless you pass `space` (a space ID). Call `list-spaces` to see
+the spaces the API key can access and which one is configured. When the user names a space, or the view reports
+that the user switched space, pass the same `space` on every follow-up call until they switch back.
+
+- `count-by-space` with `kind: "discoveries"` shows which spaces have open attack discoveries.
+- Document and acknowledge a finding in the space it is in: pass the same `space` to `manage-cases` and
+  `acknowledge-discoveries`.
+- `space` does not change which indices an ES|QL query reads. In `threat-hunt` queries, name the space's alert
+  index: `.alerts-security.alerts-<space-id>` (for example `.alerts-security.alerts-default`).
+
 ## How to call triage-attack-discoveries
 
 Call `triage-attack-discoveries` ONCE. Include `verdicts` if you can classify based on what you already know.

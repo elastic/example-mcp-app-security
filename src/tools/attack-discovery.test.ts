@@ -10,6 +10,7 @@ import fs from "fs";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
 import { registerAttackDiscoveryTools } from "./attack-discovery.js";
+import { createSpaceScopedServer } from "./space-scoped-server.js";
 import {
   createMockMcpServer,
   parseBootstrapToolText,
@@ -20,15 +21,16 @@ import {
   createMockAttackDiscoveryService,
   createMockCasesService,
 } from "../test/helpers/mockServices.js";
+import { createMockAttackDiscoveryClient } from "../test/helpers/mockServiceClients.js";
 import { createMockAnalyticsClient } from "../test/helpers/mockAnalytics.js";
 import type { AnalyticsClient } from "../elastic/analytics/index.js";
 import type {
   AttackDiscovery,
   TriagedDiscovery,
 } from "../elastic/client/index.js";
-import type {
+import {
   AttackDiscoveryService,
-  CasesService,
+  type CasesService,
 } from "../elastic/service/index.js";
 import type { KibanaCase } from "../shared/types.js";
 
@@ -494,6 +496,115 @@ describe("registerAttackDiscoveryTools", () => {
         attackDiscoveryService.acknowledgeDiscoveries
       ).toHaveBeenCalledWith(["d-1", "d-2", "d-3"]);
       expect(parseToolText(out)).toEqual({ updated: 3 });
+    });
+
+    it("fails, naming the discovery and the space, when nothing was updated", async () => {
+      vi.mocked(attackDiscoveryService.acknowledgeDiscoveries).mockResolvedValueOnce({
+        updated: 0,
+        notFound: ["d-1"],
+      });
+
+      await expect(server.tool("acknowledge-discoveries").callback({ discoveryIds: ["d-1"] })).rejects.toThrow(
+        'No attack discovery with id "d-1" was found in Kibana space "default", so nothing was acknowledged. ' +
+          "If the attack discovery is in another space, pass that space."
+      );
+    });
+
+    it("names the per-call space, and the configured one when the call passes none", async () => {
+      vi.mocked(attackDiscoveryService.acknowledgeDiscoveries).mockResolvedValue({ updated: 0 });
+      const scoped = createMockMcpServer();
+      registerAttackDiscoveryTools(createSpaceScopedServer(scoped as unknown as McpServer, "ops"), {
+        attackDiscoveryService,
+        casesService,
+        analytics,
+      });
+      const tool = scoped.tool("acknowledge-discoveries");
+
+      await expect(tool.callback({ discoveryIds: ["d-1", "d-2"], space: "soc" })).rejects.toThrow(
+        'None of the 2 attack discoveries (ids "d-1", "d-2") were found in Kibana space "soc", so nothing was acknowledged.'
+      );
+      await expect(tool.callback({ discoveryIds: ["d-1"] })).rejects.toThrow(
+        'No attack discovery with id "d-1" was found in Kibana space "ops"'
+      );
+    });
+
+    it("reports how many were acknowledged and which ids weren't found", async () => {
+      vi.mocked(attackDiscoveryService.acknowledgeDiscoveries).mockResolvedValueOnce({
+        updated: 1,
+        notFound: ["d-2", "d-3"],
+      });
+
+      const out = await server
+        .tool("acknowledge-discoveries")
+        .callback({ discoveryIds: ["d-1", "d-2", "d-3"] });
+
+      expect(parseToolText(out)).toEqual({
+        updated: 1,
+        notFound: ["d-2", "d-3"],
+        message:
+          'Acknowledged 1 of 3 attack discoveries in Kibana space "default". Not found there: "d-2", "d-3". ' +
+          "If the missing attack discoveries are in another space, pass that space.",
+      });
+    });
+
+    it("reports a partial result with the reason, not success and not 'not found', when an index refused the write", async () => {
+      vi.mocked(attackDiscoveryService.acknowledgeDiscoveries).mockResolvedValueOnce({
+        updated: 1,
+        failure: "Elasticsearch answered 403 (action [indices:data/write/update/byquery] is unauthorized)",
+      });
+
+      const out = await server.tool("acknowledge-discoveries").callback({ discoveryIds: ["d-1", "d-2"] });
+
+      const body = parseToolText<Record<string, unknown>>(out);
+      expect(body).toEqual({
+        updated: 1,
+        failure: "Elasticsearch answered 403 (action [indices:data/write/update/byquery] is unauthorized)",
+        message:
+          'Acknowledged 1 of 2 attack discoveries in Kibana space "default". The rest could not be updated: ' +
+          "Elasticsearch answered 403 (action [indices:data/write/update/byquery] is unauthorized).",
+      });
+      // No `notFound`: a view can't tell which were acknowledged, and must not drop them all.
+      expect(body).not.toHaveProperty("notFound");
+    });
+
+    it("end to end: scheduled index updates 1, adhoc index answers 403, both ids exist", async () => {
+      const attackDiscoveryClient = createMockAttackDiscoveryClient();
+      vi.mocked(attackDiscoveryClient.acknowledgeOnIndex)
+        .mockResolvedValueOnce({ updated: 1 })
+        .mockRejectedValueOnce(
+          new Error('Elasticsearch [primary] 403: {"error":{"type":"security_exception","reason":"not allowed"},"status":403}')
+        );
+      vi.mocked(attackDiscoveryClient.findExistingIds).mockResolvedValue(["d-1", "d-2"]);
+      const real = createMockMcpServer();
+      registerAttackDiscoveryTools(real as unknown as McpServer, {
+        attackDiscoveryService: new AttackDiscoveryService({ attackDiscoveryClient }),
+        casesService,
+        analytics,
+      });
+
+      const out = await real.tool("acknowledge-discoveries").callback({ discoveryIds: ["d-1", "d-2"] });
+
+      expect(parseToolText(out)).toEqual({
+        updated: 1,
+        failure: "Elasticsearch answered 403 (not allowed)",
+        message:
+          'Acknowledged 1 of 2 attack discoveries in Kibana space "default". ' +
+          "The rest could not be updated: Elasticsearch answered 403 (not allowed).",
+      });
+      expect(attackDiscoveryClient.findExistingIds).not.toHaveBeenCalled();
+    });
+
+    it("reports a partial result, not success, when fewer were updated although every id is in the space", async () => {
+      vi.mocked(attackDiscoveryService.acknowledgeDiscoveries).mockResolvedValueOnce({ updated: 1, notFound: [] });
+
+      const out = await server.tool("acknowledge-discoveries").callback({ discoveryIds: ["d-1", "d-2"] });
+
+      expect(parseToolText(out)).toEqual({
+        updated: 1,
+        notFound: [],
+        message:
+          'Acknowledged 1 of 2 attack discoveries in Kibana space "default". 1 was found there but not updated; try again.',
+      });
     });
   });
 

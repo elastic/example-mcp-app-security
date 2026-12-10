@@ -22,6 +22,18 @@ and deliver a verdict. You do not just show a list and ask the user what to do.
 | `manage-cases` | Create/search cases for documenting findings |
 | `threat-hunt` | Run ES\|QL queries for deep investigation |
 
+## Kibana spaces
+
+These tools act in the configured Kibana space unless you pass `space` (a space ID). Call `list-spaces` to see
+the spaces the API key can access and which one is configured. When the user names a space, or the view reports
+that the user switched space, pass the same `space` on every follow-up call until they switch back.
+
+- `count-by-space` with `kind: "alerts"` shows which spaces have open alerts.
+- An alert can only be acknowledged in the space it is in. Pass that `space` to `acknowledge-alert` and
+  `acknowledge-alerts-bulk`.
+- `space` does not change which indices an ES|QL query reads. In `threat-hunt` queries, name the space's alert
+  index: `.alerts-security.alerts-<space-id>` (for example `.alerts-security.alerts-default`).
+
 ## How to call triage-alerts
 
 Call `triage-alerts` ONCE. Include `query` to filter and `verdicts` if you can classify based on what

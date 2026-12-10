@@ -10,6 +10,7 @@ import fs from "fs";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
 import { registerAlertTriageTools } from "./alert-triage.js";
+import { createSpaceScopedServer } from "./space-scoped-server.js";
 import {
   createMockMcpServer,
   parseBootstrapToolText,
@@ -286,7 +287,7 @@ describe("registerAlertTriageTools", () => {
 
   describe("acknowledge-alert", () => {
     it("acknowledges a single alert and returns success metadata", async () => {
-      vi.mocked(alertsService.acknowledgeAlert).mockResolvedValueOnce(undefined);
+      vi.mocked(alertsService.acknowledgeAlert).mockResolvedValueOnce({ updated: 1 });
 
       const out = await server
         .tool("acknowledge-alert")
@@ -294,6 +295,77 @@ describe("registerAlertTriageTools", () => {
 
       expect(alertsService.acknowledgeAlert).toHaveBeenCalledWith("alert-42");
       expect(parseToolText(out)).toEqual({ success: true, alertId: "alert-42" });
+    });
+
+    it("fails, naming the alert and the space, when no alert was updated", async () => {
+      vi.mocked(alertsService.acknowledgeAlert).mockResolvedValueOnce({ updated: 0, notFound: ["alert-42"] });
+
+      await expect(server.tool("acknowledge-alert").callback({ alertId: "alert-42" })).rejects.toThrow(
+        'No alert with id "alert-42" was found in Kibana space "default", so nothing was acknowledged. ' +
+          "If the alert is in another space, pass that space."
+      );
+    });
+  });
+
+  describe("unacknowledge-alert", () => {
+    it("reopens a single alert and returns success metadata with the count", async () => {
+      vi.mocked(alertsService.setAlertWorkflowStatus).mockResolvedValueOnce({ updated: 1 });
+
+      const out = await server.tool("unacknowledge-alert").callback({ alertId: "alert-42" });
+
+      expect(alertsService.setAlertWorkflowStatus).toHaveBeenCalledWith(["alert-42"], "open");
+      expect(parseToolText(out)).toEqual({ success: true, alertId: "alert-42", updated: 1 });
+    });
+
+    it("fails, naming the alert and the space, when no alert was updated", async () => {
+      vi.mocked(alertsService.setAlertWorkflowStatus).mockResolvedValueOnce({ updated: 0, notFound: ["alert-42"] });
+
+      await expect(server.tool("unacknowledge-alert").callback({ alertId: "alert-42" })).rejects.toThrow(
+        'No alert with id "alert-42" was found in Kibana space "default", so nothing was reopened. ' +
+          "If the alert is in another space, pass that space."
+      );
+    });
+  });
+
+  describe("by-id writes in the call's space", () => {
+    /** The tools as the server registers them: scoped to a configured space, with a per-call `space`. */
+    function scopedTools(configuredSpace: string): MockMcpServer {
+      const scoped = createMockMcpServer();
+      registerAlertTriageTools(createSpaceScopedServer(scoped as unknown as McpServer, configuredSpace), {
+        alertsService,
+        analytics: noopAnalyticsClient,
+      });
+      return scoped;
+    }
+
+    it("names the per-call space when the alert isn't in it", async () => {
+      vi.mocked(alertsService.acknowledgeAlert).mockResolvedValueOnce({ updated: 0 });
+
+      await expect(
+        scopedTools("default").tool("acknowledge-alert").callback({ alertId: "a1", space: "mcp-az-validation" })
+      ).rejects.toThrow('No alert with id "a1" was found in Kibana space "mcp-az-validation", so nothing was acknowledged.');
+      expect(alertsService.acknowledgeAlert).toHaveBeenCalledWith("a1");
+    });
+
+    it("names the configured space when the call passes none", async () => {
+      vi.mocked(alertsService.acknowledgeAlert).mockResolvedValueOnce({ updated: 0 });
+      vi.mocked(alertsService.setAlertWorkflowStatus).mockResolvedValueOnce({ updated: 0 });
+      const tools = scopedTools("soc");
+
+      await expect(tools.tool("acknowledge-alert").callback({ alertId: "a1" })).rejects.toThrow(
+        'No alert with id "a1" was found in Kibana space "soc", so nothing was acknowledged.'
+      );
+      await expect(tools.tool("unacknowledge-alert").callback({ alertId: "a1" })).rejects.toThrow(
+        'No alert with id "a1" was found in Kibana space "soc", so nothing was reopened.'
+      );
+    });
+
+    it("succeeds in the per-call space when the alert is there", async () => {
+      vi.mocked(alertsService.acknowledgeAlert).mockResolvedValueOnce({ updated: 1 });
+
+      const out = await scopedTools("default").tool("acknowledge-alert").callback({ alertId: "a1", space: "soc" });
+
+      expect(parseToolText(out)).toEqual({ success: true, alertId: "a1" });
     });
   });
 
@@ -309,6 +381,37 @@ describe("registerAlertTriageTools", () => {
 
       expect(alertsService.acknowledgeAlerts).toHaveBeenCalledWith(["a", "b"]);
       expect(parseToolText(out)).toEqual({ updated: 2 });
+    });
+
+    it("reports how many were acknowledged and which ids weren't found", async () => {
+      vi.mocked(alertsService.acknowledgeAlerts).mockResolvedValueOnce({ updated: 2, notFound: ["c"] });
+
+      const out = await server.tool("acknowledge-alerts-bulk").callback({ alertIds: ["a", "b", "c"] });
+
+      expect(parseToolText(out)).toEqual({
+        updated: 2,
+        notFound: ["c"],
+        message:
+          'Acknowledged 2 of 3 alerts in Kibana space "default". Not found there: "c". ' +
+          "If the missing alert is in another space, pass that space.",
+      });
+    });
+
+    it("fails, naming the ids and the space, when none of the alerts was updated", async () => {
+      vi.mocked(alertsService.acknowledgeAlerts).mockResolvedValueOnce({ updated: 0, notFound: ["a", "b"] });
+
+      await expect(server.tool("acknowledge-alerts-bulk").callback({ alertIds: ["a", "b"] })).rejects.toThrow(
+        'None of the 2 alerts (ids "a", "b") were found in Kibana space "default", so nothing was acknowledged. ' +
+          "If the alerts are in another space, pass that space."
+      );
+    });
+
+    it("keeps returning a zero count for an empty id list", async () => {
+      vi.mocked(alertsService.acknowledgeAlerts).mockResolvedValueOnce({ updated: 0 });
+
+      const out = await server.tool("acknowledge-alerts-bulk").callback({ alertIds: [] });
+
+      expect(parseToolText(out)).toEqual({ updated: 0 });
     });
   });
 

@@ -78,4 +78,5 @@ Rule management dashboard:
 
 Generate ECS-compliant security events:
 - Windows Credential Theft, AWS Privilege Escalation, Okta Identity Takeover, Ransomware Kill Chain
-- All data tagged for safe cleanup
+- All data is tagged `elastic-security-sample-data` so cleanup can find it. Cleanup deletes the tagged events it can find and the sample alerts in the current Kibana space; it does not delete the detection rules created for a scenario
+- Alerts and rules go to the current Kibana space. Events go to the shared `logs-*-default` data streams whatever the space, so enabled detection rules in other spaces that read those indices can raise alerts from them. See [Kibana space](setup-local.md#kibana-space)

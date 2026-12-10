@@ -16,10 +16,14 @@ import type { SecurityAlert } from "../shared/types.js";
 import { createMcpAppBootstrap } from "../shared/mcp-app-bootstrap.js";
 import type { AlertsService } from "../elastic/service/index.js";
 import type { AnalyticsClient } from "../elastic/analytics/index.js";
+import { checkByIdWrite, type ByIdWriteWording } from "./by-id-write.js";
 import { registerTrackedAppTool } from "./tracked-app-tool.js";
 import { resolveViewPath } from "./view-path.js";
 
 const RESOURCE_URI = "ui://triage-alerts/mcp-app.html";
+
+const ALERTS_ACKNOWLEDGED: ByIdWriteWording = { one: "alert", many: "alerts", done: "acknowledged" };
+const ALERTS_REOPENED: ByIdWriteWording = { one: "alert", many: "alerts", done: "reopened" };
 
 export interface AlertTriageToolDeps {
   readonly alertsService: AlertsService;
@@ -167,7 +171,7 @@ export function registerAlertTriageTools(
       _meta: { ui: { visibility: ["model", "app"] } },
     },
     async ({ alertId }) => {
-      await alertsService.acknowledgeAlert(alertId);
+      checkByIdWrite([alertId], await alertsService.acknowledgeAlert(alertId), ALERTS_ACKNOWLEDGED);
       return {
         content: [{ type: "text" as const, text: JSON.stringify({ success: true, alertId }) }],
       };
@@ -188,6 +192,7 @@ export function registerAlertTriageTools(
     },
     async ({ alertId }) => {
       const result = await alertsService.setAlertWorkflowStatus([alertId], "open");
+      checkByIdWrite([alertId], result, ALERTS_REOPENED);
       return {
         content: [{ type: "text" as const, text: JSON.stringify({ success: true, alertId, ...result }) }],
       };
@@ -208,8 +213,9 @@ export function registerAlertTriageTools(
     },
     async ({ alertIds }) => {
       const result = await alertsService.acknowledgeAlerts(alertIds);
+      const partial = checkByIdWrite(alertIds, result, ALERTS_ACKNOWLEDGED);
       return {
-        content: [{ type: "text" as const, text: JSON.stringify(result) }],
+        content: [{ type: "text" as const, text: JSON.stringify({ ...result, ...partial }) }],
       };
     }
   );
