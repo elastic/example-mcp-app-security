@@ -2,9 +2,9 @@
 
 ## Tool Types
 
-- **View tools** (`triage-alerts`, `triage-attack-discoveries`, `manage-cases`, `manage-rules`, `threat-hunt`, `generate-sample-data`, `generate-attack-discovery`): The LLM calls these. Each returns a compact text summary AND renders an interactive UI.
+- **View tools** (`triage-alerts`, `triage-attack-discoveries`, `manage-cases`, `manage-rules`, `threat-hunt`, `generate-sample-data`, `generate-attack-discovery`, `review-alert-zero-proposals`): The LLM calls these. Each returns a compact text summary AND renders an interactive UI.
 - **Data and action tools** (`poll-alerts`, `get-alert-context`, `find-rules`, `get-rule`, `execute-esql`, `list-indices`, `get-mapping`, `update-case`, etc.): The UI calls these for interactivity, and the LLM can call them directly. They are registered with `visibility: ["model", "app"]` so they stay usable from skills and from hosts that don't render views, such as Claude Code.
-- **App-only** (`report-analytics-event`): Registered with `visibility: ["app"]`. MCP hosts (including Claude Code 2.1.280+) remove these from the LLM's tool list, so reserve this for UI plumbing the LLM should never call.
+- **App-only** (`report-analytics-event`, and the Alert Zero view's `list-alert-zero-proposals`, `get-alert-zero-proposal-detail`, `get-alert-zero-investigation`, `approve-alert-zero-proposal`, `dismiss-alert-zero-proposal`): Registered with `visibility: ["app"]`. MCP hosts (including Claude Code 2.1.280+) remove these from the LLM's tool list, so reserve this for UI plumbing and for actions the LLM should never take.
 
 ## How Views Are Built
 
@@ -43,6 +43,9 @@ The graph starts with a single node. Click `+` to expand — each expansion runs
 ### Attack Discovery On-Demand
 The `generate-attack-discovery` tool triggers Kibana's Attack Discovery API with any AI connector. Progress is polled via `/api/attack_discovery/generations` and shown as Kibana-style banners.
 
+### Human-Only Alert Zero Decisions
+Alert Zero proposals can isolate hosts, kill processes, and change detection rules. The tools that approve or decline a proposal are app-only: hosts that follow the MCP Apps visibility rules hide them from the LLM, so they run only when a person clicks Approve or Decline in the view. The server cannot tell the view from the model, so a host that ignores `visibility` would still list them; the bundled skill tells the model never to call them. The LLM gets three tools: `review-alert-zero-proposals` (open the queue), `get-alert-zero-proposal` (explain one proposal), and `check-alert-zero-status` (is Alert Zero available in a space, and if not, why).
+
 ### Kibana 9.x Compatibility
 All Kibana API calls include `elastic-api-version: 2023-10-31` headers, `x-elastic-internal-origin: Kibana` for internal APIs, and camelCase field names.
 
@@ -58,7 +61,7 @@ Two read-only tools span spaces and always run in the configured space:
 - **`list-spaces`**: the spaces the API key can access (`GET /api/spaces/space`) and the configured space.
 - **`count-by-space`**: open alerts (default: last 7 days) or open attack discoveries (default: last 1 day) per space, from one aggregation on `kibana.space_ids` across every space's indices.
 
-Views call `list-spaces` after connecting. When the key can access two or more spaces, the Alert triage, Attack Discovery, Cases, and Detection rules headers show a space control. Switching spaces adds `space` to the view's own tool calls for the rest of the session and calls `app.updateModelContext()` so the model passes the same `space` on follow-up calls. A view rendered by a tool call that passed `space` opens in that space (the provider reads it from `ontoolinput`) and shows "Back to <configured>". Threat Hunt and Sample Data have no space control; they use the space of the call that rendered them, or the configured space.
+Views call `list-spaces` after connecting. When the key can access two or more spaces, the Alert triage, Attack Discovery, Cases, Detection rules, and Alert Zero headers show a space control. Switching spaces adds `space` to the view's own tool calls for the rest of the session and calls `app.updateModelContext()` so the model passes the same `space` on follow-up calls. A view rendered by a tool call that passed `space` opens in that space (the provider reads it from `ontoolinput`) and shows "Back to <configured>". Threat Hunt and Sample Data have no space control; they use the space of the call that rendered them, or the configured space.
 
 Not everything follows the space:
 

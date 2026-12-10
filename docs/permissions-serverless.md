@@ -64,6 +64,19 @@ All built-in Serverless Security roles use `cluster: read_project_routing` rathe
 
 ---
 
+## Alert Zero
+
+The Alert Zero tools review **proposals**: actions that Alert Zero's AI SOC Workers propose and a person approves or declines. The role tier table above was not tested against them.
+
+- **Subscription:** the project needs the **Security Complete** tier. Alert Zero is not available in other tiers.
+- **Per-space setting:** turn on the Advanced Setting `securitySolution:enableAlertZero` in the space. It is off by default in every space.
+- **Solution view:** Serverless Security projects have no solution view to choose, so the stateful solution view requirement does not apply.
+- **Kibana feature privileges** (named as in the role editor): AlertZero (Read), Proposed Actions (Read, or All to approve or decline; declining needs All too), Agent Builder (Read), and Agentic Investigations (Read). Approving also needs the privileges of the action itself. AlertZero does not include investigation access, so grant Agentic Investigations separately.
+
+An approved action runs with the API key's privileges, so the role also needs the privileges for the action itself. To find out why Alert Zero is unavailable, ask the assistant "is Alert Zero enabled?" (the `check-alert-zero-status` tool).
+
+---
+
 ## Connecting with a built-in role identity
 
 The MCP app requires an API key. Create one in Kibana under **Stack Management → API Keys** while logged in as the user whose role you want to use. The key inherits that user's role permissions.

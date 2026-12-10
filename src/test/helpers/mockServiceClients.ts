@@ -7,6 +7,7 @@
 
 import { vi } from "vitest";
 import type { AlertsClient } from "../../elastic/client/alertsClient.js";
+import type { AlertZeroClient } from "../../elastic/client/alertZeroClient.js";
 import type { AttackDiscoveryClient } from "../../elastic/client/attackDiscoveryClient.js";
 import type { CasesClient } from "../../elastic/client/casesClient.js";
 import type { EntityDetailClient } from "../../elastic/client/entityDetailClient.js";
@@ -108,6 +109,31 @@ export function createMockSampleDataClient(): SampleDataClient {
     "resolves",
   ]);
   vi.mocked(client.resolves).mockResolvedValue(true);
+  return client;
+}
+
+export function createMockAlertZeroClient(): AlertZeroClient {
+  const client = mockClient<AlertZeroClient>([
+    "getInvestigationsCount",
+    "getCapabilities",
+    "getSpace",
+    "getAlertZeroSetting",
+    "getProposalsByCategory",
+    "getProposal",
+    "listProposalsByConversation",
+    "getConversation",
+    "getConversationAttachments",
+    "getCurrentUserProfile",
+    "bulkGetUserProfiles",
+    "approveProposal",
+    "dismissProposal",
+    "getRuleById",
+    "getRuleByRuleId",
+    "searchAlertsByIds",
+    "searchAlertsByTags",
+    "canReadAlertsIndex",
+    "listInvestigations",
+  ]);
   return client;
 }
 

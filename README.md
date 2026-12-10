@@ -14,7 +14,7 @@ An [MCP App](https://modelcontextprotocol.io/extensions/apps/overview) that brin
 
 ## What This Does
 
-This project provides six interactive security operations tools, each with a rich React-based UI that renders inline when Claude (or another MCP host) calls the tool:
+This project provides seven interactive security operations tools, each with a rich React-based UI that renders inline when Claude (or another MCP host) calls the tool:
 
 | Tool | What It Does |
 |------|-------------|
@@ -24,10 +24,11 @@ This project provides six interactive security operations tools, each with a ric
 | **Detection Rules** | Browse, tune, and manage detection rules with KQL search and noisy rules analysis |
 | **Threat Hunt** | ES\|QL workbench with clickable entities and a D3 investigation graph |
 | **Sample Data** | Generate ECS security events for demos across 4 attack chain scenarios |
+| **Alert Zero Proposals** | Review the actions Alert Zero's AI SOC Workers propose, see the evidence behind each one, and approve or decline them yourself |
 
 See [docs/features.md](docs/features.md) for a full breakdown of each tool's capabilities.
 
-Tools work in one Kibana space at a time: `default`, or the space set in your cluster config (see [Kibana space](docs/setup-local.md#kibana-space)). When the API key can access more than one space, the Alert Triage, Attack Discovery, Case Management, and Detection Rules views can switch spaces for the session.
+Tools work in one Kibana space at a time: `default`, or the space set in your cluster config (see [Kibana space](docs/setup-local.md#kibana-space)). When the API key can access more than one space, the Alert Triage, Attack Discovery, Case Management, Detection Rules, and Alert Zero Proposals views can switch spaces for the session.
 
 ## Quick Start
 
@@ -37,6 +38,8 @@ Tools work in one Kibana space at a time: `default`, or the space set in your cl
 > Claude Desktop handles the rest — during install, fill in your Elasticsearch URL, Kibana URL, and API key. See [Creating an API key](docs/setup-local.md#creating-an-api-key) if you need to generate one first.
 >
 > For the API key's permissions, see [Required permissions](docs/permissions.md) (stateful) or [Serverless permissions](docs/permissions-serverless.md) (Elastic Cloud Serverless Security projects). The stateful Quickstart uses Kibana's built-in **editor** (full-featured) or **viewer** (read-only) role plus a small companion role for index access — fastest unless you need a fully scripted custom role.
+>
+> Alert Zero has its own requirements: an Enterprise license (the Security Complete tier on Serverless), a per-space setting, and four Kibana feature privileges. See [Alert Zero](docs/permissions.md#alert-zero).
 
 For other hosts (Cursor, VS Code, Claude Code) or building from source, see [Installation](#installation) below.
 
@@ -44,7 +47,7 @@ For other hosts (Cursor, VS Code, Claude Code) or building from source, see [Ins
 
 ![Interaction Flow](docs/screenshots/interaction-flow.png)
 
-When a user asks Claude to triage alerts or run a threat hunt, Claude calls a model-facing tool on this server. The tool returns a compact text summary to Claude **and** an interactive React UI that renders inline in the conversation. The UI then calls the server's data and action tools directly for all subsequent interactions — keeping the LLM context small while the UI has full data access. Those tools are also visible to the model, so Claude Code and custom skills can call them without the UI.
+When a user asks Claude to triage alerts or run a threat hunt, Claude calls a model-facing tool on this server. The tool returns a compact text summary to Claude **and** an interactive React UI that renders inline in the conversation. The UI then calls the server's data and action tools directly for all subsequent interactions — keeping the LLM context small while the UI has full data access. Those tools are also visible to the model, so Claude Code and custom skills can call them without the UI. Alert Zero is the exception: the tools its UI uses to load proposals and to approve or decline them are marked app-only, so hosts that follow the MCP Apps visibility rules keep them out of the model's tool list and a person makes the decision in the UI.
 
 See [docs/architecture.md](docs/architecture.md) for details on how views are built, how the UI communicates with the server, and key design decisions.
 

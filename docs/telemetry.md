@@ -49,9 +49,9 @@ around every tool _except_ the app-only `report-analytics-event`
 Emitted once per mount of each top-level React view, via the app-only
 `report-analytics-event` MCP tool.
 
-| Field     | Type    | Allowed values (closed enum)                                                                                |
-|-----------|---------|-------------------------------------------------------------------------------------------------------------|
-| `view_id` | keyword | `alert-triage`, `attack-discovery`, `case-management`, `detection-rules`, `sample-data`, `threat-hunt`      |
+| Field     | Type    | Allowed values (closed enum)                                                                                         |
+|-----------|---------|----------------------------------------------------------------------------------------------------------------------|
+| `view_id` | keyword | `alert-triage`, `alert-zero`, `attack-discovery`, `case-management`, `detection-rules`, `sample-data`, `threat-hunt` |
 
 ## Allowed `tool_id` values
 
@@ -63,15 +63,18 @@ acknowledge-alert
 acknowledge-alerts-bulk
 acknowledge-discoveries
 add-case-comment
+approve-alert-zero-proposal
 approve-discoveries
 assess-discovery-confidence
 attach-alert-to-case
+check-alert-zero-status
 check-existing-sample-data
 cleanup-sample-data
 count-by-space
 create-case
 create-rule
 create-rules-for-scenario
+dismiss-alert-zero-proposal
 enrich-discovery
 execute-esql
 find-rules
@@ -79,6 +82,9 @@ generate-attack-discovery
 generate-sample-data
 generate-scenario
 get-alert-context
+get-alert-zero-investigation
+get-alert-zero-proposal
+get-alert-zero-proposal-detail
 get-case
 get-case-alerts
 get-case-comments
@@ -89,6 +95,7 @@ get-rule
 get-user-profile
 investigate-entity
 list-ai-connectors
+list-alert-zero-proposals
 list-cases
 list-indices
 list-spaces
@@ -99,6 +106,7 @@ noisy-rules
 patch-rule
 poll-alerts
 poll-discoveries
+review-alert-zero-proposals
 threat-hunt
 toggle-rule
 triage-alerts

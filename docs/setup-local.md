@@ -111,7 +111,7 @@ Use the Kibana base URL or one ending in `/s/<id>`, nothing longer. A URL copied
 
 In Claude Desktop's install dialog, the optional **Kibana space** field maps to `spaceId`. Leave it empty for the `default` space.
 
-The configured space is where every tool call runs unless it passes a `space` argument; the Alert triage, Attack Discovery, Cases, and Detection rules views can also switch spaces for the session. See [Kibana Spaces](architecture.md#kibana-spaces) for how this works, and [Minimum required permissions](permissions.md) for the privileges the API key needs in each space.
+The configured space is where every tool call runs unless it passes a `space` argument; the Alert triage, Attack Discovery, Cases, Detection rules, and Alert Zero views can also switch spaces for the session. See [Kibana Spaces](architecture.md#kibana-spaces) for how this works, and [Minimum required permissions](permissions.md) for the privileges the API key needs in each space.
 
 Limits to know about:
 

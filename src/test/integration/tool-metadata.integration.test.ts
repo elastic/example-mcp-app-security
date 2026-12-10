@@ -27,7 +27,18 @@ const SKILLS_DIR = path.resolve(
  * added here becomes unreachable from skills and from hosts that don't
  * render the views.
  */
-const APP_ONLY_TOOLS = ["report-analytics-event"];
+const APP_ONLY_TOOLS = [
+  "report-analytics-event",
+  // alert-zero: the three loaders return unbounded payloads that the bounded
+  // review-alert-zero-proposals / get-alert-zero-proposal tools already give
+  // the model; approve and dismiss are deliberately human-only, behind
+  // buttons in the view.
+  "list-alert-zero-proposals",
+  "get-alert-zero-proposal-detail",
+  "get-alert-zero-investigation",
+  "approve-alert-zero-proposal",
+  "dismiss-alert-zero-proposal",
+];
 
 /**
  * Hosts may auto-approve `readOnlyHint` tools, so only list tools whose
@@ -58,6 +69,13 @@ const READ_ONLY_TOOLS = [
   "get-rule",
   "validate-query",
   "noisy-rules",
+  // alert-zero
+  "review-alert-zero-proposals",
+  "get-alert-zero-proposal",
+  "check-alert-zero-status",
+  "list-alert-zero-proposals",
+  "get-alert-zero-proposal-detail",
+  "get-alert-zero-investigation",
   // sample-data
   "generate-sample-data",
   "check-existing-sample-data",
@@ -80,6 +98,8 @@ const DESTRUCTIVE_TOOLS = [
   "manage-exceptions",
   "create-rules-for-scenario",
   "cleanup-sample-data",
+  "approve-alert-zero-proposal",
+  "dismiss-alert-zero-proposal",
 ];
 
 /** Spec default when `_meta.ui.visibility` is omitted. */
@@ -129,7 +149,7 @@ describe("tool metadata", () => {
   });
 
   describe("visibility", () => {
-    it("exposes every tool to the model except the UI telemetry hook", () => {
+    it("exposes every tool to the model except the UI telemetry hook and the Alert Zero view-only tools", () => {
       const hiddenFromModel = tools
         .filter((tool) => !visibilityOf(tool).includes("model"))
         .map((tool) => tool.name)
@@ -184,7 +204,7 @@ describe("tool metadata", () => {
       }
     });
 
-    it("marks exactly the rule-changing and data-deleting tools as destructive", () => {
+    it("marks exactly the rule-changing, data-deleting and proposal-deciding tools as destructive", () => {
       expect(
         namesWhere((tool) => tool.annotations?.destructiveHint === true)
       ).toEqual([...DESTRUCTIVE_TOOLS].sort());
